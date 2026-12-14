@@ -1,0 +1,62 @@
+{
+  "modpack": {
+    "name": "Cursed Walking - A Modern Zombie Apocalypse",
+    "author": "OnMod",
+    "minecraftVersion": "1.20.1",
+    "loader": "Forge 47.4.x",
+    "recommendedRamClientGb": "6-10",
+    "recommendedRamServerGb": "8-12"
+  },
+  "coreMods": [
+    { "name": "The Hordes", "role": "Hordas a cada 10 dias do mundo e sistema de infecção (25%/hit, 4 estágios)" },
+    { "name": "In Control", "role": "Controle de spawn por fases de dias (0 a 91+)" },
+    { "name": "Scaling Mob Difficulty", "role": "Aumenta vida, dano, velocidade e loot dos mobs ao longo dos dias" },
+    { "name": "TaCZ (Timeless and Classics Zero)", "role": "Armas de fogo modernas, munições, bancada Gun Smith Table e acessórios" },
+    { "name": "Marbled's Arsenal", "role": "Armaduras táticas, máscaras de gás (CM6M) e set Juggernaut" },
+    { "name": "Lot' a Melees", "role": "Armas corpo-a-corpo modernas para início e médio jogo" },
+    { "name": "The Lost Cities + Terralith + YUNG's", "role": "Cidades abandonadas, bunkers, laboratórios e dungeons com loot customizado" },
+    { "name": "Create (+ Steam 'n' Rails + Slice & Dice)", "role": "Automação industrial, fabricação de Blaze Rods e processamento de munição" },
+    { "name": "SecurityCraft", "role": "Blocos reforçados, minas, câmeras e portas seguras para defesa da base" },
+    { "name": "Farmer's Delight + Spice of Life Onion", "role": "Culinária avançada e bônus de vida por diversidade alimentar" },
+    { "name": "Immersive Aircraft", "role": "Aeronaves leves para exploração segura sobre cidades" },
+    { "name": "Serene Seasons", "role": "Estações do ano que afetam plantações" },
+    { "name": "Flan", "role": "Sistema de reivindicação e proteção de terreno" },
+    { "name": "Simple Voice Chat", "role": "Chat de voz por proximidade e walkie-talkies dentro do jogo" },
+    { "name": "Oculus + Distant Horizons", "role": "Shaders integrados e renderização de longa distância (NÃO usar OptiFine)" }
+  ],
+  "adaptedRecipesAndSources": {
+    "vaccine": "Craftada com flores Foxweed (encontradas em biomas de floresta); cura infecção e dá 350s de imunidade.",
+    "blaze_rod": "Obtida via receitas customizadas do mod Create (Nether é desativado).",
+    "netherite_debris": "Gerado em cavernas/superfície do Overworld sem precisar de Nether.",
+    "ender_pearl": "Drop de variantes especiais de zumbis equivalentes a Endermen e baús de estrutura.",
+    "gunpowder": "Drop de variantes explosivas/mineradoras de zumbis e loot militar.",
+    "shulker_alternative": "Usar Backpacks (Mochilas), pois a dimensão do End está desativada."
+  },
+  "commonTroubleshooting": [
+    {
+      "symptom": "Crash ao iniciar ou bug visual/tela preta com shaders",
+      "cause": "OptiFine instalado manualmente no modpack",
+      "fix": "Remova o OptiFine; use o Oculus + Complementary Shaders que já vêm configurados no pack."
+    },
+    {
+      "symptom": "Erro de geração de chunks ou cidades corrompidas",
+      "cause": "Opção de geração Lost Cities ativada manualmente na tela de criação de mundo",
+      "fix": "Crie o mundo com as configurações padrão do modpack; as cidades já geram automaticamente."
+    },
+    {
+      "symptom": "Portal do Nether apenas teleporta para o Spawn",
+      "cause": "Comportamento intencional do Cursed Walking",
+      "fix": "Nether e End são desativados de propósito. Use Create para Blaze Rods e explore cavernas/The Depths para itens avançados."
+    },
+    {
+      "symptom": "Travamentos ou queda severa de TPS/FPS em cidades",
+      "cause": "Pouca RAM alocada ou Distance Simulation / Render Distance muito altos para IA de zumbis",
+      "fix": "Aloque 8 GB de RAM no launcher, reduza Simulation Distance para 6-8 e Render Distance ou desative Distant Horizons em PCs mais fracos."
+    },
+    {
+      "symptom": "Erro 'Registry mismatch' ou lista de mods faltando ao conectar",
+      "cause": "Versão diferente do modpack entre cliente e servidor",
+      "fix": "Garanta que todos os jogadores usem exatamente a mesma versão do Cursed Walking no CurseForge/Prism Launcher."
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+# Dependencias e builds
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Variaveis de ambiente e segredos locais
+.env
+.env.local
+.env.*.local
+
+# Logs e arquivos temporarios
+logs/
+*.log
+tmp/
+.cache/
+screenshots-cache/
+
+# Arquivos de sistema / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

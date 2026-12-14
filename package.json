@@ -1,0 +1,49 @@
+{
+  "name": "cursed-walking-ai-bridge",
+  "version": "1.0.0",
+  "description": "Multimodal Discord AI Chatbot (Cursed Walking Forge 1.20.1 RAG, Voice STT/TTS, Music) integrated with a WebSocket/HTTP Minecraft Screenshot & Telemetry Bridge.",
+  "type": "module",
+  "main": "dist/discord-bot/index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/discord-bot/index.js",
+    "start:bridge": "node dist/minecraft-bridge/index.js",
+    "dev": "tsx discord-bot/index.ts",
+    "dev:bridge": "tsx minecraft-bridge/index.ts",
+    "register-commands": "tsx discord-bot/commands.ts --register",
+    "test": "tsx --test tests/*.test.ts"
+  },
+  "keywords": [
+    "discord-bot",
+    "minecraft",
+    "cursed-walking",
+    "forge-1.20.1",
+    "gemini-ai",
+    "voice-bot",
+    "websocket",
+    "vision",
+    "rag"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@discordjs/voice": "^0.19.2",
+    "@noble/ciphers": "^1.3.0",
+    "@snazzah/davey": "^0.2.0",
+    "chokidar": "^4.0.3",
+    "discord.js": "^14.28.1",
+    "dotenv": "^16.4.7",
+    "mineflayer": "^4.23.0",
+    "opusscript": "^0.0.8",
+    "prism-media": "^1.3.5",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
