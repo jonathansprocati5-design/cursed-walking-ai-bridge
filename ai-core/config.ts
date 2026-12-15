@@ -19,11 +19,11 @@ function parseIntBounded(
 }
 
 function parseVoiceMode(value: string | undefined): VoiceMode {
-  const normalized = String(value ?? 'wakeword').trim().toLowerCase();
+  const normalized = String(value ?? 'ptt').trim().toLowerCase();
   if (normalized === 'always' || normalized === 'ptt' || normalized === 'wakeword') {
     return normalized;
   }
-  return 'wakeword';
+  return 'ptt';
 }
 
 function parseCaptureMode(value: string | undefined): CaptureMode {
@@ -59,14 +59,18 @@ export function loadConfig(envPath?: string): AppConfig {
     geminiApiBaseUrl: (env.GEMINI_API_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta')
       .trim()
       .replace(/\/+$/, ''),
-    geminiModel: (env.GEMINI_MODEL || 'gemini-2.5-flash').trim(),
-    geminiSttModel: (env.GEMINI_STT_MODEL || 'gemini-2.5-flash').trim(),
-    geminiTtsModel: (env.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts').trim(),
+    geminiModel: (env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim(),
+    geminiSttModel: (env.GEMINI_STT_MODEL || 'gemini-3.5-flash-lite').trim(),
+    geminiTtsModel: (env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-lite-tts').trim(),
     geminiTtsVoice: (env.GEMINI_TTS_VOICE || 'Kore').trim(),
+    geminiEmbeddingModel: (env.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-2').trim(),
     ttsEnabled: parseBool(env.TTS_ENABLED, true),
+    ttsStreaming: parseBool(env.TTS_STREAMING, true),
 
     knowledgeBaseDir: path.resolve(env.KNOWLEDGE_BASE_DIR || './knowledge-base'),
-    ragTopK: parseIntBounded(env.RAG_TOP_K, 4, 1, 12),
+    ragTopK: parseIntBounded(env.RAG_TOP_K, 3, 1, 10),
+    ragEmbeddingsEnabled: parseBool(env.RAG_EMBEDDINGS_ENABLED, true),
+    chatMaxHistoryTurns: parseIntBounded(env.CHAT_MAX_HISTORY_TURNS, 8, 2, 30),
 
     bridgeHost: (env.BRIDGE_HOST || '0.0.0.0').trim(),
     bridgePort: parseIntBounded(env.BRIDGE_PORT, 8765, 1, 65535),
@@ -79,23 +83,21 @@ export function loadConfig(envPath?: string): AppConfig {
     captureMode: parseCaptureMode(env.CAPTURE_MODE),
     watchScreenshotsAutoAnalyze: parseBool(env.WATCH_SCREENSHOTS_AUTO_ANALYZE, true),
     visionAutoSpeakInCall: parseBool(env.VISION_AUTO_SPEAK_IN_CALL, false),
+    visionMaxWidth: parseIntBounded(env.VISION_MAX_WIDTH, 1280, 480, 3840),
+    visionMaxHeight: parseIntBounded(env.VISION_MAX_HEIGHT, 720, 360, 2160),
+    visionImageQuality: parseIntBounded(env.VISION_IMAGE_QUALITY, 80, 40, 95),
 
     voiceMode: parseVoiceMode(env.VOICE_MODE),
     wakeWords: wakeWords.length > 0 ? wakeWords : ['gemini', 'cursed'],
-    voiceSilenceMs: parseIntBounded(env.VOICE_SILENCE_MS, 750, 250, 5000),
-    voiceMinSpeechMs: parseIntBounded(env.VOICE_MIN_SPEECH_MS, 400, 150, 5000),
+    voiceSilenceMs: parseIntBounded(env.VOICE_SILENCE_MS, 550, 250, 5000),
+    voiceMinSpeechMs: parseIntBounded(env.VOICE_MIN_SPEECH_MS, 320, 150, 5000),
     voiceMaxSpeechMs: parseIntBounded(env.VOICE_MAX_SPEECH_MS, 20000, 2000, 60000),
-    voiceMinRms: parseIntBounded(env.VOICE_MIN_RMS, 120, 10, 5000),
+    voiceMinRms: parseIntBounded(env.VOICE_MIN_RMS, 140, 10, 5000),
 
     ffmpegPath: (env.FFMPEG_PATH || 'ffmpeg').trim(),
     ytdlpPath: (env.YTDLP_PATH || 'yt-dlp').trim(),
     musicDefaultVolume: parseIntBounded(env.MUSIC_DEFAULT_VOLUME, 50, 0, 150),
 
-    mineflayerEnabled: parseBool(env.MINEFLAYER_ENABLED, false),
-    mineflayerHost: (env.MINEFLAYER_HOST || '127.0.0.1').trim(),
-    mineflayerPort: parseIntBounded(env.MINEFLAYER_PORT, 25565, 1, 65535),
-    mineflayerUsername: (env.MINEFLAYER_USERNAME || 'CursedAIWatcher').trim(),
-    mineflayerVersion: (env.MINEFLAYER_VERSION || '1.20.1').trim(),
     minecraftLogPath: (env.MINECRAFT_LOG_PATH || '').trim(),
   };
 }

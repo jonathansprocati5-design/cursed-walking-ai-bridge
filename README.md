@@ -10,32 +10,32 @@ Sistema modular em **Node.js + TypeScript** que integra um **Assistente de IA Mu
 flowchart LR
     subgraph Minecraft["PC / Servidor Minecraft (Cursed Walking 1.20.1)"]
         MC_F2["Pasta screenshots/ (Tecla F2)"]
-        MC_CAP["Captura Ativa (OS / Hotkey F10)"]
-        MC_BOT["Mineflayer / latest.log (Opcional)"]
+        MC_CAP["Captura Ativa (OS / Hotkey F10 & PTT F9)"]
+        MC_LOG["Leitor latest.log (Auto / [CHAT])"]
     end
 
     subgraph Bridge["/minecraft-bridge"]
-        AGENT["BridgeAgent (WS Client + Backoff Reconnect)"]
-        SERVER["BridgeServer (WebSocket + HTTP REST)"]
+        AGENT["BridgeAgent (WS Client + Compressão Sharp)"]
+        SERVER["BridgeServer (WebSocket + Failover)"]
     end
 
     subgraph Discord["/discord-bot"]
-        BOT["DiscordBotApp (Slash Commands & Chat)"]
-        VOICE["VoiceSessionManager (@discordjs/voice + VAD)"]
+        BOT["DiscordBotApp (Slash Commands & Botão PTT)"]
+        VOICE["VoiceSessionManager (@discordjs/opus + VAD)"]
         MUSIC["MusicManager (yt-dlp + ffmpeg)"]
-        COORD["AudioCoordinator (Pausa Música no TTS)"]
-        VISION["VisionHandler (Embeds + TTS Opcional)"]
+        COORD["AudioCoordinator (TTS Streaming + Música)"]
+        VISION["VisionHandler (Embeds + TTS Paralelo)"]
     end
 
     subgraph AI["/ai-core & /knowledge-base"]
-        KB["KnowledgeBase RAG (.md / .json)"]
-        GEMINI["GeminiClient (Chat + Visão)"]
-        SPEECH["SpeechService (STT 16kHz + TTS 48kHz)"]
+        KB["KnowledgeBase RAG Híbrido (BM25 + Embeddings)"]
+        GEMINI["GeminiClient (3.5 Flash-Lite Fail-Fast)"]
+        SPEECH["SpeechService (STT + TTS Streaming 3.8)"]
     end
 
     MC_F2 --> AGENT
     MC_CAP --> AGENT
-    MC_BOT --> AGENT
+    MC_LOG --> AGENT
     AGENT <-->|"WebSocket Autenticado (ws)"| SERVER
     SERVER --> VISION
     BOT <--> GEMINI
@@ -49,17 +49,14 @@ flowchart LR
 ```
 
 ### Principais Funcionalidades
-1. **Especialista em *Cursed Walking* com RAG (`/knowledge-base` + `/ai-core`):**
-   - Indexação local de guias `.md` e catálogo `.json` cobrindo fases de zumbis por dia (*In Control*), hordas a cada 10 dias (*The Hordes*), Luas de Sangue, chance de infecção (25%/hit) e vacina de *Foxweed*, armas *TaCZ*, armaduras *Marbled's Arsenal*, substituição do Nether/End por *Create* e a dimensão endgame *The Depths*.
-2. **Conversa por Voz na Call (STT + LLM + TTS):**
-   - Decodificação Opus (`@discordjs/voice` + `prism-media`), filtro de ruído por energia RMS (VAD), transcrição via Gemini Multimodal (STT), resposta contextual e síntese de voz reproduzida de volta na call (TTS) com reconexão automática de voz.
+1. **Especialista em *Cursed Walking* com RAG Híbrido (`/knowledge-base` + `/ai-core`):**
+   - Busca híbrida enxuta (BM25 + embeddings vetoriais `gemini-embedding-2` + histórico limitado) cobrindo *In Control*, *The Hordes*, infecção/vacina *Foxweed*, armas *TaCZ*, *Marbled's Arsenal*, *Create* e *The Depths*.
+2. **Conversa por Voz Ultra-Rápida na Call (`@discordjs/opus` + SSE Streaming TTS):**
+   - Modo padrão **Push-to-Talk (`ptt`)** via botão na call, `/falar` ou tecla `F9` no PC (também suporta `wakeword` e `always` com VAD local de 20 ms), decodificador nativo `@discordjs/opus`, *thinking* mínimo/desativado e streaming de TTS em tempo real (`gemini-3.8-flash-lite-tts`), além de desconexão automática quando a call esvazia.
 3. **Sistema de Música sem Conflito com TTS (`AudioCoordinator`):**
-   - Busca e streaming de músicas via `yt-dlp` + `ffmpeg` (`/play`, `/pause`, `/resume`, `/skip`, `/stop`, `/queue`, `/volume`).
-   - Quando a IA precisa falar na call (resposta de voz ou resumo de print), o `AudioCoordinator` pausa a música preservando a posição exata, reproduz a fila de falas TTS sequencialmente e retoma a música automaticamente ao final.
-4. **Ponte Minecraft + Visão Computacional (`/minecraft-bridge`):**
-   - **Automático (`F2`):** Monitora a pasta `screenshots/` do Minecraft e envia novos prints automaticamente ao canal do Discord.
-   - **Sob Demanda (`/screenshot`):** O bot solicita via WebSocket ao `BridgeAgent` uma captura instantânea da tela (ou do último `F2`) para diagnosticar erros de craft, invasões, status de HUD/pressão ou bugs visuais (como OptiFine vs Oculus).
-   - **Atalho no Windows (`F10`):** Script PowerShell sem dependências externas (`minecraft-bridge/scripts/hotkey-capture.ps1`) para analisar a tela sem dar Alt+Tab.
+   - Busca e streaming via `yt-dlp` + `ffmpeg` (`/play`, `/pause`, `/resume`, `/skip`, `/stop`, `/queue`, `/volume`). Quando a IA fala na call, o `AudioCoordinator` pausa a música, reproduz o streaming TTS e retoma automaticamente ao fim.
+4. **Ponte Minecraft + Otimização de Imagem (`sharp` + `/minecraft-bridge`):**
+   - Redimensionamento/compressão JPEG automática com `sharp` (1280×720) antes de trafegar na ponte WebSocket e enviar ao Gemini, leitor direto de `logs/latest.log` (`[CHAT]` e alertas reais de horda), captura DPI-aware no Windows e atalho `F10` (print) / `F9` (voz PTT) via [hotkey-capture.ps1](minecraft-bridge/scripts/hotkey-capture.ps1).
 
 ---
 
@@ -68,40 +65,36 @@ flowchart LR
 ```text
 cursed-walking-ai-bridge/
 ├── .env.example                      # Template completo de variáveis de ambiente
+├── .gitattributes                    # Normalização CRLF para scripts .bat/.ps1 no Windows
 ├── .gitignore
 ├── LICENSE
 ├── README.md
 ├── package.json
 ├── tsconfig.json
 ├── types/
-│   └── ambient.d.ts                  # Tipagens para prism-media e opusscript
+│   └── ambient.d.ts
 ├── knowledge-base/                   # Contexto RAG especialista em Cursed Walking 1.20.1
-│   ├── 01-overview-and-world.md
-│   ├── 02-zombies-phases-hordes.md
-│   ├── 03-infection-and-survival.md
-│   ├── 04-weapons-armor-create.md
-│   ├── 05-the-depths-endgame.md
-│   └── mods-and-troubleshooting.json
-├── ai-core/                          # Núcleo Gemini (RAG, Chat, Visão, STT, TTS, Áudio PCM/WAV)
+├── ai-core/                          # Núcleo Gemini (RAG, Chat, Visão, ImageOptimizer, STT/TTS Streaming)
 │   ├── audioUtils.ts
 │   ├── config.ts
 │   ├── geminiClient.ts
+│   ├── imageOptimizer.ts
 │   ├── index.ts
 │   ├── knowledgeBase.ts
 │   ├── prompts.ts
 │   ├── speechService.ts
 │   └── types.ts
-├── minecraft-bridge/                 # Ponte WebSocket/HTTP, Watchers, Captura e Mineflayer
+├── minecraft-bridge/                 # Ponte WebSocket/HTTP, Watchers, Captura e Leitor de Log
 │   ├── bridgeAgent.ts
 │   ├── bridgeServer.ts
 │   ├── desktopCapture.ts
 │   ├── index.ts
-│   ├── mineflayerConnector.ts
+│   ├── logReader.ts
 │   ├── protocol.ts
 │   ├── screenshotWatcher.ts
 │   └── scripts/
 │       └── hotkey-capture.ps1
-├── discord-bot/                      # Bot Discord, Voz, Música, Visão e AudioCoordinator
+├── discord-bot/                      # Bot Discord, Voz (@discordjs/opus), Música, Visão e AudioCoordinator
 │   ├── audioCoordinator.ts
 │   ├── bot.ts
 │   ├── commands.ts
@@ -110,17 +103,14 @@ cursed-walking-ai-bridge/
 │   ├── visionHandler.ts
 │   └── voiceSessionManager.ts
 └── tests/                            # Testes automatizados (node:test via tsx)
-    ├── audioCoordinator.test.ts
-    ├── bridgeProtocol.test.ts
-    └── knowledgeBase.test.ts
 ```
 
 ---
 
 ## Pré-requisitos e Instalação de Dependências
 
-### 1. Node.js (v20 LTS ou v22 LTS)
-Verifique se possui Node.js 20+:
+### 1. Node.js (v22 LTS recomendado)
+Verifique se possui Node.js 22+:
 ```bash
 node -v
 npm -v
@@ -199,12 +189,9 @@ npm run build
 npm test
 ```
 
-### 2. Registrar os Slash Commands no Discord
-```bash
-npm run register-commands
-```
+### 2. Modo Tudo-em-Um (Bot + Ponte na mesma máquina)
+*(Os Slash Commands são registrados automaticamente ao iniciar o bot.)*
 
-### 3. Modo Tudo-em-Um (Bot + Ponte na mesma máquina)
 Garanta `BRIDGE_LOCAL_AGENT=true` no `.env` e inicie:
 ```bash
 npm start
@@ -212,19 +199,20 @@ npm start
 npm run dev
 ```
 
-### 4. Modo Distribuído (Bot em VPS + Agente no PC do Jogador)
+### 3. Modo Distribuído (Bot em VPS + Agente no PC do Jogador)
 - **Na VPS / Host do Bot:** defina `BRIDGE_LOCAL_AGENT=false` no `.env` e rode `npm start`.
 - **No PC com Minecraft:** configure `BRIDGE_WS_URL=ws://IP_DA_VPS:8765`, o mesmo `BRIDGE_AUTH_TOKEN` e `MINECRAFT_SCREENSHOTS_PATH`, e rode:
   ```bash
   npm run build
   npm run start:bridge
   ```
-- **Opcional — Atalho Global `F10` no Windows:**
-  Com o agente rodando no PC, abra outro PowerShell e execute:
+- **Opcional — Atalhos Globais `F10` (Print) e `F9` (Voz PTT) no Windows:**
+  Com o agente rodando no PC, abra `atalho-f10.bat` ou execute:
   ```powershell
   powershell -ExecutionPolicy Bypass -File minecraft-bridge/scripts/hotkey-capture.ps1
   ```
-  Sempre que apertar **`F10`** dentro do Minecraft, a tela é capturada, enviada ao Discord e resumida na call!
+  - **`F10`**: captura a tela do Minecraft, comprime com `sharp`, envia ao Discord e resume na call!
+  - **`F9`**: abre o microfone Push-to-Talk por 15s na call para perguntar sem dar Alt+Tab!
 
 ---
 
@@ -235,8 +223,10 @@ npm run dev
 | `/ask <pergunta> [imagem] [falar_na_call]` | Pergunta ao especialista em *Cursed Walking* (com print opcional) |
 | `@Bot <pergunta>` *(ou enviar print + menção)* | Conversa ou analisa imagens diretamente no chat de texto |
 | `/clear` | Limpa o histórico de memória da IA no canal atual |
-| `/join` / `/leave` | Entra ou sai da sua call de voz atual |
-| `/tts <true\|false>` | Liga ou desliga respostas faladas (TTS) na call |
+| `/join` / `/leave` | Entra na call (com botões Push-to-Talk) ou sai da call (sai sozinho se ficar vazia) |
+| `/falar` | Abre o microfone da IA por 15s na call (modo Push-to-Talk) |
+| `/voice-mode <ptt\|wakeword\|always>` | Altera o modo de captura de voz na call |
+| `/tts <true\|false>` | Liga ou desliga respostas faladas (TTS em streaming) na call |
 | `/play <busca ou link>` | Toca música online na call (`yt-dlp` + `ffmpeg`) |
 | `/pause` / `/resume` / `/skip` / `/stop` | Controla a reprodução de música sem interferir no TTS |
 | `/queue` / `/volume <0-150>` | Exibe a fila de músicas ou ajusta o volume |

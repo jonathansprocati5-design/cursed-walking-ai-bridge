@@ -165,3 +165,181 @@ export function stripWavHeader(
 
   return { pcmData, sampleRate, channels, hadWavHeader: true };
 }
+
+/**
+ * Upsampler em streaming (chunk a chunk) de PCM 16-bit LE (ex: 24kHz mono do Gemini SSE)
+ * para 48kHz stereo PCM compativel com @discordjs/voice sem estalos nas bordas.
+ */
+export class StreamingPcmUpsampler {
+  private sampleRate: number;
+  private channels: number;
+  private prevSample = 0;
+  private hasPrev = false;
+  private carryByte: Buffer | null = null;
+
+  constructor(sampleRate = 24000, channels = 1) {
+    this.sampleRate = sampleRate;
+    this.channels = channels;
+  }
+
+  configure(sampleRate: number, channels: number): void {
+    if (sampleRate > 0) this.sampleRate = sampleRate;
+    if (channels === 1 || channels === 2) this.channels = channels;
+  }
+
+  push(rawChunk: Buffer): Buffer {
+    if (!rawChunk || rawChunk.length === 0) {
+      return Buffer.alloc(0);
+    }
+
+    let pcm = rawChunk;
+    if (this.carryByte !== null) {
+      pcm = Buffer.concat([this.carryByte, rawChunk]);
+      this.carryByte = null;
+    }
+
+    const bytesPerFrame = Math.max(1, this.channels) * 2;
+    const remainder = pcm.length % bytesPerFrame;
+    if (remainder !== 0) {
+      this.carryByte = Buffer.from(pcm.subarray(pcm.length - remainder));
+      pcm = pcm.subarray(0, pcm.length - remainder);
+    }
+
+    const srcFrames = Math.floor(pcm.length / bytesPerFrame);
+    if (srcFrames === 0) {
+      return Buffer.alloc(0);
+    }
+
+    // Caminho rapido 24kHz mono -> 48kHz stereo (padrao Gemini TTS streaming)
+    if (this.sampleRate === 24000 && this.channels === 1) {
+      if (!this.hasPrev) {
+        const out = Buffer.allocUnsafe((srcFrames * 2 - 1) * 4);
+        let prev = pcm.readInt16LE(0);
+        out.writeInt16LE(prev, 0);
+        out.writeInt16LE(prev, 2);
+        let outOffset = 4;
+        for (let i = 1; i < srcFrames; i++) {
+          const curr = pcm.readInt16LE(i * 2);
+          const mid = Math.round((prev + curr) * 0.5);
+          out.writeInt16LE(mid, outOffset);
+          out.writeInt16LE(mid, outOffset + 2);
+          out.writeInt16LE(curr, outOffset + 4);
+          out.writeInt16LE(curr, outOffset + 6);
+          outOffset += 8;
+          prev = curr;
+        }
+        this.prevSample = prev;
+        this.hasPrev = true;
+        return out;
+      }
+
+      const out = Buffer.allocUnsafe(srcFrames * 2 * 4);
+      let prev = this.prevSample;
+      for (let i = 0; i < srcFrames; i++) {
+        const curr = pcm.readInt16LE(i * 2);
+        const mid = Math.round((prev + curr) * 0.5);
+        const base = i * 8;
+        out.writeInt16LE(mid, base);
+        out.writeInt16LE(mid, base + 2);
+        out.writeInt16LE(curr, base + 4);
+        out.writeInt16LE(curr, base + 6);
+        prev = curr;
+      }
+      this.prevSample = prev;
+      return out;
+    }
+
+    return upsampleTo48kStereo(pcm, this.sampleRate, this.channels);
+  }
+
+  flush(): Buffer {
+    if (this.sampleRate === 24000 && this.channels === 1 && this.hasPrev) {
+      const out = Buffer.allocUnsafe(4);
+      out.writeInt16LE(this.prevSample, 0);
+      out.writeInt16LE(this.prevSample, 2);
+      this.hasPrev = false;
+      return out;
+    }
+    return Buffer.alloc(0);
+  }
+}
+
+export interface VadSpeechResult {
+  hasSpeech: boolean;
+  trimmedPcm: Buffer;
+  activeSpeechMs: number;
+  peakRms: number;
+}
+
+/**
+ * VAD local por janela de 20ms em PCM 16kHz mono.
+ * Filtra cliques/picos digitais e silencio, mantendo apenas a faixa ativa com margem curta.
+ */
+export function extractActiveSpeech16k(
+  pcm16kMono: Buffer,
+  options: { minRms: number; minSpeechMs: number; frameMs?: number; padMs?: number }
+): VadSpeechResult {
+  const frameMs = Math.max(10, options.frameMs ?? 20);
+  const padMs = Math.max(0, options.padMs ?? 120);
+  const samplesPerFrame = Math.floor((16000 * frameMs) / 1000);
+  const bytesPerFrame = samplesPerFrame * 2;
+  const totalFrames = Math.floor(pcm16kMono.length / bytesPerFrame);
+
+  if (totalFrames === 0) {
+    return { hasSpeech: false, trimmedPcm: Buffer.alloc(0), activeSpeechMs: 0, peakRms: 0 };
+  }
+
+  let firstActive = -1;
+  let lastActive = -1;
+  let activeFrames = 0;
+  let peakRms = 0;
+
+  for (let f = 0; f < totalFrames; f++) {
+    const startByte = f * bytesPerFrame;
+    let sumSq = 0;
+    let zeroCrossings = 0;
+    let prevSign = 0;
+
+    for (let s = 0; s < samplesPerFrame; s++) {
+      const sample = pcm16kMono.readInt16LE(startByte + s * 2);
+      sumSq += sample * sample;
+      const sign = sample >= 0 ? 1 : -1;
+      if (s > 0 && sign !== prevSign) {
+        zeroCrossings += 1;
+      }
+      prevSign = sign;
+    }
+
+    const frameRms = Math.sqrt(sumSq / samplesPerFrame);
+    if (frameRms > peakRms) peakRms = frameRms;
+    const zcr = zeroCrossings / Math.max(1, samplesPerFrame - 1);
+
+    if (frameRms >= options.minRms && zcr < 0.85) {
+      activeFrames += 1;
+      if (firstActive === -1) firstActive = f;
+      lastActive = f;
+    }
+  }
+
+  const activeSpeechMs = activeFrames * frameMs;
+  if (firstActive === -1 || activeSpeechMs < options.minSpeechMs) {
+    return {
+      hasSpeech: false,
+      trimmedPcm: Buffer.alloc(0),
+      activeSpeechMs,
+      peakRms: Math.round(peakRms),
+    };
+  }
+
+  const padFrames = Math.ceil(padMs / frameMs);
+  const sliceStartFrame = Math.max(0, firstActive - padFrames);
+  const sliceEndFrame = Math.min(totalFrames, lastActive + 1 + padFrames);
+
+  return {
+    hasSpeech: true,
+    trimmedPcm: pcm16kMono.subarray(sliceStartFrame * bytesPerFrame, sliceEndFrame * bytesPerFrame),
+    activeSpeechMs,
+    peakRms: Math.round(peakRms),
+  };
+}
+

@@ -16,9 +16,11 @@ interface ConnectedAgent {
   clientName: string;
   platform: string;
   isAlive: boolean;
+  connectedAt: number;
 }
 
 interface PendingCaptureRequest {
+  agentId: string;
   resolve: (payload: ScreenshotPayload) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
@@ -158,39 +160,77 @@ export class BridgeServer extends EventEmitter {
     }
   }
 
-  async requestCapture(options?: {
-    prompt?: string;
-    speakInCall?: boolean;
-    timeoutMs?: number;
-  }): Promise<ScreenshotPayload> {
-    const targetAgent = [...this.agents.values()].find(
-      (a) => a.authenticated && a.ws.readyState === WebSocket.OPEN
-    );
+  private getOrderedCaptureCandidates(): ConnectedAgent[] {
+    return [...this.agents.values()]
+      .filter((a) => a.authenticated && a.ws.readyState === WebSocket.OPEN)
+      .sort((a, b) => {
+        // Prioriza agente remoto do PC do jogador sobre o agente embutido local
+        const aLocal = a.clientName === 'local-embedded-agent' ? 1 : 0;
+        const bLocal = b.clientName === 'local-embedded-agent' ? 1 : 0;
+        if (aLocal !== bLocal) return aLocal - bLocal;
+        // Em empate, escolhe a conexao mais recente
+        return b.connectedAt - a.connectedAt;
+      });
+  }
 
-    if (!targetAgent) {
-      throw new Error(
-        'Nenhum agente do Minecraft conectado na ponte WebSocket. Inicie o agente ou envie uma imagem diretamente.'
-      );
-    }
-
+  private requestCaptureFromAgent(
+    agent: ConnectedAgent,
+    options?: { prompt?: string; speakInCall?: boolean; timeoutMs?: number }
+  ): Promise<ScreenshotPayload> {
     const requestId = crypto.randomUUID();
-    const timeoutMs = options?.timeoutMs ?? 12_000;
+    const timeoutMs = options?.timeoutMs ?? 6_000;
 
     return new Promise<ScreenshotPayload>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingCaptures.delete(requestId);
-        reject(new Error('Tempo esgotado aguardando a captura de tela do agente Minecraft.'));
+        reject(
+          new Error(
+            `Tempo esgotado aguardando captura do agente "${agent.clientName}".`
+          )
+        );
       }, timeoutMs);
+      timer.unref();
 
-      this.pendingCaptures.set(requestId, { resolve, reject, timer });
+      this.pendingCaptures.set(requestId, {
+        agentId: agent.id,
+        resolve,
+        reject,
+        timer,
+      });
 
-      this.sendJson(targetAgent.ws, {
+      this.sendJson(agent.ws, {
         type: 'request_screenshot',
         requestId,
         prompt: options?.prompt,
         speakInCall: options?.speakInCall,
       });
     });
+  }
+
+  async requestCapture(options?: {
+    prompt?: string;
+    speakInCall?: boolean;
+    timeoutMs?: number;
+  }): Promise<ScreenshotPayload> {
+    const candidates = this.getOrderedCaptureCandidates();
+
+    if (candidates.length === 0) {
+      throw new Error(
+        'Nenhum agente do Minecraft conectado na ponte WebSocket. Inicie o agente ou envie uma imagem diretamente.'
+      );
+    }
+
+    let lastError: Error | null = null;
+    for (const candidate of candidates) {
+      if (candidate.ws.readyState !== WebSocket.OPEN) continue;
+      try {
+        return await this.requestCaptureFromAgent(candidate, options);
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+      }
+    }
+
+    throw lastError || new Error('Falha ao capturar tela pelos agentes conectados.');
   }
 
   private handleWebSocketConnection(ws: WebSocket, req: http.IncomingMessage): void {
@@ -205,6 +245,7 @@ export class BridgeServer extends EventEmitter {
       clientName: 'minecraft-agent',
       platform: 'unknown',
       isAlive: true,
+      connectedAt: Date.now(),
     };
 
     this.agents.set(id, agent);
@@ -250,6 +291,7 @@ export class BridgeServer extends EventEmitter {
         agent.authenticated = true;
         agent.clientName = msg.clientName || 'minecraft-agent';
         agent.platform = msg.platform || 'unknown';
+        agent.connectedAt = Date.now();
         if (!wasAuthenticated) {
           this.sendJson(ws, { type: 'auth_ok', clientId: id, serverTime: Date.now() });
           this.emit('agentConnected', { clientId: id, clientName: agent.clientName });
@@ -298,6 +340,18 @@ export class BridgeServer extends EventEmitter {
       clearTimeout(authTimeout);
       const removed = this.agents.get(id);
       this.agents.delete(id);
+
+      // Falha rapida em capturas pendentes desse agente para tentar fallback imediatamente
+      for (const [reqId, pending] of this.pendingCaptures.entries()) {
+        if (pending.agentId === id) {
+          clearTimeout(pending.timer);
+          this.pendingCaptures.delete(reqId);
+          pending.reject(
+            new Error(`Agente "${removed?.clientName || id}" desconectou durante a captura.`)
+          );
+        }
+      }
+
       if (removed?.authenticated) {
         this.emit('agentDisconnected', { clientId: id, clientName: removed.clientName });
       }

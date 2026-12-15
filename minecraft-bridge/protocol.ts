@@ -44,7 +44,13 @@ export type BridgeMessage =
     }
   | {
       type: 'game_event';
-      eventType: 'chat_command' | 'player_death' | 'horde_warning' | 'log_alert' | 'telemetry';
+      eventType:
+        | 'chat_command'
+        | 'player_death'
+        | 'horde_warning'
+        | 'log_alert'
+        | 'telemetry'
+        | 'ptt_trigger';
       message: string;
       player?: string;
       telemetry?: GameTelemetrySnapshot;

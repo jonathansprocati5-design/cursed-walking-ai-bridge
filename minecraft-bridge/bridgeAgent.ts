@@ -1,9 +1,10 @@
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import { WebSocket } from 'ws';
+import { optimizeImageForVision } from '../ai-core/imageOptimizer.js';
 import type { CaptureMode } from '../ai-core/types.js';
 import { captureMinecraftScreen } from './desktopCapture.js';
-import { MineflayerConnector } from './mineflayerConnector.js';
+import { MinecraftLogReader } from './logReader.js';
 import { parseBridgeMessage, type BridgeMessage } from './protocol.js';
 import { ScreenshotWatcher, type WatchedScreenshot } from './screenshotWatcher.js';
 
@@ -16,14 +17,10 @@ export interface BridgeAgentOptions {
   hotkeyPort?: number;
   reconnectBaseMs?: number;
   clientName?: string;
-  mineflayer?: {
-    enabled: boolean;
-    host: string;
-    port: number;
-    username: string;
-    version: string;
-    logPath?: string;
-  };
+  logPath?: string;
+  maxImageWidth?: number;
+  maxImageHeight?: number;
+  imageQuality?: number;
 }
 
 export class BridgeAgent extends EventEmitter {
@@ -34,7 +31,7 @@ export class BridgeAgent extends EventEmitter {
   private reconnectAttempts = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private watcher: ScreenshotWatcher | null = null;
-  private mineflayer: MineflayerConnector | null = null;
+  private logReader: MinecraftLogReader | null = null;
   private hotkeyServer: http.Server | null = null;
 
   constructor(options: BridgeAgentOptions) {
@@ -52,19 +49,24 @@ export class BridgeAgent extends EventEmitter {
     if (this.options.watchAutoAnalyze) {
       this.watcher = new ScreenshotWatcher(this.options.screenshotsDir);
       this.watcher.on('screenshot', (shot: WatchedScreenshot) => {
-        this.sendScreenshot({
+        this.prepareAndSendScreenshot({
           filename: shot.filename,
           mimeType: shot.mimeType,
           imageBuffer: shot.imageBuffer,
           source: 'watcher',
+        }).catch((err) => {
+          console.error('[BridgeAgent] Erro ao otimizar/enviar screenshot:', err);
         });
       });
       await this.watcher.start();
     }
 
-    if (this.options.mineflayer) {
-      this.mineflayer = new MineflayerConnector(this.options.mineflayer);
-      this.mineflayer.on('gameEvent', (evt) => {
+    this.logReader = new MinecraftLogReader({
+      logPath: this.options.logPath,
+      screenshotsDir: this.options.screenshotsDir,
+    });
+    if (this.logReader.getLogPath()) {
+      this.logReader.on('gameEvent', (evt) => {
         this.sendMessage({
           type: 'game_event',
           eventType: evt.eventType,
@@ -73,7 +75,7 @@ export class BridgeAgent extends EventEmitter {
           telemetry: evt.telemetry,
         });
       });
-      await this.mineflayer.start();
+      await this.logReader.start();
     }
 
     if (this.options.hotkeyPort && this.options.hotkeyPort > 0) {
@@ -95,9 +97,9 @@ export class BridgeAgent extends EventEmitter {
       this.watcher = null;
     }
 
-    if (this.mineflayer) {
-      await this.mineflayer.stop();
-      this.mineflayer = null;
+    if (this.logReader) {
+      await this.logReader.stop();
+      this.logReader = null;
     }
 
     if (this.hotkeyServer) {
@@ -133,7 +135,7 @@ export class BridgeAgent extends EventEmitter {
       this.options.captureMode
     );
 
-    this.sendScreenshot({
+    await this.prepareAndSendScreenshot({
       requestId: options?.requestId,
       filename: captured.filename,
       mimeType: captured.mimeType,
@@ -141,6 +143,31 @@ export class BridgeAgent extends EventEmitter {
       prompt: options?.prompt,
       speakInCall: options?.speakInCall,
       source: options?.source || 'command',
+    });
+  }
+
+  async prepareAndSendScreenshot(params: {
+    requestId?: string;
+    filename: string;
+    mimeType: string;
+    imageBuffer: Buffer;
+    prompt?: string;
+    speakInCall?: boolean;
+    source: 'watcher' | 'command' | 'hotkey';
+  }): Promise<boolean> {
+    const optimized = await optimizeImageForVision(params.imageBuffer, {
+      filename: params.filename,
+      mimeType: params.mimeType,
+      maxWidth: this.options.maxImageWidth,
+      maxHeight: this.options.maxImageHeight,
+      quality: this.options.imageQuality,
+    });
+
+    return this.sendScreenshot({
+      ...params,
+      filename: optimized.filename,
+      mimeType: optimized.mimeType,
+      imageBuffer: optimized.buffer,
     });
   }
 
@@ -162,7 +189,7 @@ export class BridgeAgent extends EventEmitter {
       prompt: params.prompt,
       speakInCall: params.speakInCall,
       source: params.source,
-      telemetry: this.mineflayer?.getTelemetrySnapshot(),
+      telemetry: this.logReader?.getTelemetrySnapshot(),
     });
   }
 
@@ -271,6 +298,18 @@ export class BridgeAgent extends EventEmitter {
               JSON.stringify({ error: err instanceof Error ? err.message : 'Capture error' })
             );
           });
+        return;
+      }
+
+      if (req.url?.startsWith('/hotkey/ptt')) {
+        const sent = this.sendMessage({
+          type: 'game_event',
+          eventType: 'ptt_trigger',
+          message: 'Hotkey F9 Push-to-Talk acionado',
+        });
+        this.emit('pttTrigger');
+        res.writeHead(sent ? 200 : 503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: sent, ptt: true }));
         return;
       }
 

@@ -4,7 +4,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ======================================================================
-echo  Cursed Walking AI Bridge — Inicializacao Rapida (Windows)
+echo  Cursed Walking AI Bridge - Inicializacao Rapida (Windows)
 echo ======================================================================
 
 where node >nul 2>&1

@@ -1,5 +1,6 @@
 import { AttachmentBuilder, EmbedBuilder, type TextBasedChannel } from 'discord.js';
 import type { GeminiClient } from '../ai-core/geminiClient.js';
+import { optimizeImageForVision, sanitizeAttachmentFilename } from '../ai-core/imageOptimizer.js';
 import type { AppConfig } from '../ai-core/types.js';
 import { formatTelemetrySummary, type ScreenshotPayload } from '../minecraft-bridge/protocol.js';
 import type { VoiceSessionManager } from './voiceSessionManager.js';
@@ -26,17 +27,27 @@ export class VisionHandler {
     speakInCall?: boolean;
     telemetrySummary?: string;
   }): Promise<void> {
-    const result = await this.gemini.analyzeScreenshot({
-      imageBuffer: params.imageBuffer,
-      mimeType: params.mimeType,
+    const optimized = await optimizeImageForVision(params.imageBuffer, {
       filename: params.filename,
+      mimeType: params.mimeType,
+      maxWidth: this.config.visionMaxWidth,
+      maxHeight: this.config.visionMaxHeight,
+      quality: this.config.visionImageQuality,
+    });
+
+    const safeFilename = sanitizeAttachmentFilename(optimized.filename, optimized.mimeType);
+
+    const result = await this.gemini.analyzeScreenshot({
+      imageBuffer: optimized.buffer,
+      mimeType: optimized.mimeType,
+      filename: safeFilename,
       userQuestion: params.userQuestion,
       source: params.sourceLabel,
       telemetryContext: params.telemetrySummary,
     });
 
-    const attachment = new AttachmentBuilder(params.imageBuffer, {
-      name: params.filename || 'minecraft-screenshot.png',
+    const attachment = new AttachmentBuilder(optimized.buffer, {
+      name: safeFilename,
     });
 
     const description =
@@ -48,7 +59,7 @@ export class VisionHandler {
       .setColor(0xb91c1c)
       .setTitle('🧟 Analise Tatica — Cursed Walking Vision')
       .setDescription(description)
-      .setImage(`attachment://${attachment.name}`)
+      .setImage(`attachment://${safeFilename}`)
       .addFields(
         { name: 'Origem', value: params.sourceLabel, inline: true },
         { name: 'Modelo', value: result.model, inline: true },
@@ -60,25 +71,27 @@ export class VisionHandler {
       )
       .setTimestamp();
 
-    if ('send' in params.channel) {
-      await params.channel.send({
-        embeds: [embed],
-        files: [attachment],
-      });
-    }
+    const sendPromise =
+      'send' in params.channel
+        ? params.channel.send({
+            embeds: [embed],
+            files: [attachment],
+          })
+        : Promise.resolve();
 
     const shouldSpeak =
       Boolean(params.speakInCall) &&
       Boolean(params.guildId) &&
       this.voiceManager.hasActiveSession(params.guildId!);
 
-    if (shouldSpeak && params.guildId && result.spokenSummary) {
-      await this.voiceManager
-        .speakText(params.guildId, result.spokenSummary)
-        .catch((err) => {
-          console.error('[VisionHandler] Falha ao falar analise na call:', err);
-        });
-    }
+    const speakPromise =
+      shouldSpeak && params.guildId && result.spokenSummary
+        ? this.voiceManager.speakText(params.guildId, result.spokenSummary).catch((err) => {
+            console.error('[VisionHandler] Falha ao falar analise na call:', err);
+          })
+        : Promise.resolve();
+
+    await Promise.allSettled([sendPromise, speakPromise]);
   }
 
   async handleBridgeScreenshot(

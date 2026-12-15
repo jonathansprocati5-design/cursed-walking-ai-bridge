@@ -42,29 +42,69 @@ function runCommand(cmd: string, args: string[], timeoutMs = 8000): Promise<void
   });
 }
 
-async function captureDesktopNative(): Promise<Buffer> {
-  const outFile = path.join(os.tmpdir(), `cw-capture-${Date.now()}.png`);
+async function captureDesktopNative(): Promise<{ buffer: Buffer; mimeType: string; ext: string }> {
+  const isWin = process.platform === 'win32';
+  const ext = isWin ? '.jpg' : '.png';
+  const mimeType = isWin ? 'image/jpeg' : 'image/png';
+  const outFile = path.join(os.tmpdir(), `cw-capture-${Date.now()}${ext}`);
+
   try {
-    if (process.platform === 'win32') {
+    if (isWin) {
       const escaped = outFile.replace(/'/g, "''");
+      // Captura DPI-aware (escala Windows 125%/150%) + PrintWindow PW_RENDERFULLCONTENT para janela do Minecraft
       const psScript = [
-        'Add-Type -AssemblyName System.Windows.Forms',
         'Add-Type -AssemblyName System.Drawing',
-        '$bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds',
-        '$bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)',
-        '$graphics = [System.Drawing.Graphics]::FromImage($bmp)',
-        '$graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)',
-        `$bmp.Save('${escaped}', [System.Drawing.Imaging.ImageFormat]::Png)`,
-        '$graphics.Dispose()',
+        'Add-Type -AssemblyName System.Windows.Forms',
+        'Add-Type @"',
+        'using System;',
+        'using System.Runtime.InteropServices;',
+        'public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }',
+        'public class CwWinCapture {',
+        '  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();',
+        '  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);',
+        '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+        '  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);',
+        '  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);',
+        '  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);',
+        '  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);',
+        '  public static void InitDpi() { try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { try { SetProcessDPIAware(); } catch {} } }',
+        '}',
+        '"@',
+        '[CwWinCapture]::InitDpi()',
+        '$bmp = $null',
+        '$hwnd = [CwWinCapture]::GetForegroundWindow()',
+        '$rect = New-Object RECT',
+        'if ($hwnd -ne [IntPtr]::Zero -and -not [CwWinCapture]::IsIconic($hwnd) -and [CwWinCapture]::GetWindowRect($hwnd, [ref]$rect)) {',
+        '  $w = $rect.Right - $rect.Left; $h = $rect.Bottom - $rect.Top',
+        '  if ($w -ge 320 -and $h -ge 240) {',
+        '    $cand = New-Object System.Drawing.Bitmap($w, $h)',
+        '    $g = [System.Drawing.Graphics]::FromImage($cand)',
+        '    $hdc = $g.GetHdc()',
+        '    $ok = [CwWinCapture]::PrintWindow($hwnd, $hdc, 2)',
+        '    $g.ReleaseHdc($hdc)',
+        '    if ($ok) { $bmp = $cand } else { $g.Dispose(); $cand.Dispose() }',
+        '    if ($bmp -ne $null) { $g.Dispose() }',
+        '  }',
+        '}',
+        'if ($bmp -eq $null) {',
+        '  $sw = [CwWinCapture]::GetSystemMetrics(0); $sh = [CwWinCapture]::GetSystemMetrics(1)',
+        '  if ($sw -le 0 -or $sh -le 0) { $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $sw = $b.Width; $sh = $b.Height }',
+        '  $bmp = New-Object System.Drawing.Bitmap($sw, $sh)',
+        '  $g = [System.Drawing.Graphics]::FromImage($bmp)',
+        '  $g.CopyFromScreen(0, 0, 0, 0, (New-Object System.Drawing.Size($sw, $sh)))',
+        '  $g.Dispose()',
+        '}',
+        `$bmp.Save('${escaped}', [System.Drawing.Imaging.ImageFormat]::Jpeg)`,
         '$bmp.Dispose()',
-      ].join('; ');
+      ].join('\n');
+
       await runCommand('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript]);
-      return await fs.readFile(outFile);
+      return { buffer: await fs.readFile(outFile), mimeType, ext };
     }
 
     if (process.platform === 'darwin') {
       await runCommand('screencapture', ['-x', outFile]);
-      return await fs.readFile(outFile);
+      return { buffer: await fs.readFile(outFile), mimeType, ext };
     }
 
     // Linux: tenta Wayland (grim) e X11 (scrot / import)
@@ -78,7 +118,7 @@ async function captureDesktopNative(): Promise<Buffer> {
     for (const [cmd, args] of candidates) {
       try {
         await runCommand(cmd, args);
-        return await fs.readFile(outFile);
+        return { buffer: await fs.readFile(outFile), mimeType, ext };
       } catch (err) {
         lastErr = err instanceof Error ? err : new Error(String(err));
       }
@@ -135,11 +175,11 @@ export async function captureMinecraftScreen(
 ): Promise<CapturedImage> {
   if (mode === 'desktop' || mode === 'auto') {
     try {
-      const buffer = await captureDesktopNative();
+      const captured = await captureDesktopNative();
       return {
-        buffer,
-        filename: `desktop-${Date.now()}.png`,
-        mimeType: 'image/png',
+        buffer: captured.buffer,
+        filename: `desktop-${Date.now()}${captured.ext}`,
+        mimeType: captured.mimeType,
         method: 'desktop',
       };
     } catch (err) {

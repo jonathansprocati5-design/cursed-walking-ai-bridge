@@ -15,10 +15,14 @@ export interface AppConfig {
   geminiSttModel: string;
   geminiTtsModel: string;
   geminiTtsVoice: string;
+  geminiEmbeddingModel: string;
   ttsEnabled: boolean;
+  ttsStreaming: boolean;
 
   knowledgeBaseDir: string;
   ragTopK: number;
+  ragEmbeddingsEnabled: boolean;
+  chatMaxHistoryTurns: number;
 
   bridgeHost: string;
   bridgePort: number;
@@ -31,6 +35,9 @@ export interface AppConfig {
   captureMode: CaptureMode;
   watchScreenshotsAutoAnalyze: boolean;
   visionAutoSpeakInCall: boolean;
+  visionMaxWidth: number;
+  visionMaxHeight: number;
+  visionImageQuality: number;
 
   voiceMode: VoiceMode;
   wakeWords: string[];
@@ -43,11 +50,6 @@ export interface AppConfig {
   ytdlpPath: string;
   musicDefaultVolume: number;
 
-  mineflayerEnabled: boolean;
-  mineflayerHost: string;
-  mineflayerPort: number;
-  mineflayerUsername: string;
-  mineflayerVersion: string;
   minecraftLogPath: string;
 }
 
@@ -63,6 +65,8 @@ export interface RagChunk {
   title: string;
   content: string;
   tokens: string[];
+  localVector?: Float32Array;
+  embedding?: Float32Array;
 }
 
 export interface RagSearchResult {
@@ -91,4 +95,13 @@ export interface SpeechSynthesisResult {
   model: string;
   voice: string;
   durationMs: number;
+}
+
+export interface SpeechStreamStats {
+  model: string;
+  voice: string;
+  streamed: boolean;
+  firstChunkMs: number;
+  totalMs: number;
+  totalPcmBytes: number;
 }

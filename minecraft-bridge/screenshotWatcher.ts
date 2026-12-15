@@ -10,14 +10,30 @@ export interface WatchedScreenshot {
   imageBuffer: Buffer;
 }
 
+const DEDUPE_TTL_MS = 2_000;
+const CACHE_ENTRY_MAX_AGE_MS = 60_000;
+
 export class ScreenshotWatcher extends EventEmitter {
   private readonly screenshotsDir: string;
   private watcher: FSWatcher | null = null;
+  private cleanupTimer: NodeJS.Timeout | null = null;
   private readonly recentlyProcessed = new Map<string, number>();
 
   constructor(screenshotsDir: string) {
     super();
     this.screenshotsDir = path.resolve(screenshotsDir);
+  }
+
+  getCacheSize(): number {
+    return this.recentlyProcessed.size;
+  }
+
+  pruneRecentlyProcessed(now = Date.now()): void {
+    for (const [filePath, ts] of this.recentlyProcessed.entries()) {
+      if (now - ts > CACHE_ENTRY_MAX_AGE_MS) {
+        this.recentlyProcessed.delete(filePath);
+      }
+    }
   }
 
   async start(): Promise<void> {
@@ -29,8 +45,8 @@ export class ScreenshotWatcher extends EventEmitter {
       ignoreInitial: true,
       depth: 0,
       awaitWriteFinish: {
-        stabilityThreshold: 400,
-        pollInterval: 100,
+        stabilityThreshold: 250,
+        pollInterval: 80,
       },
     });
 
@@ -44,10 +60,20 @@ export class ScreenshotWatcher extends EventEmitter {
       console.error('[ScreenshotWatcher] Erro no observador de arquivos:', err);
     });
 
+    this.cleanupTimer = setInterval(() => {
+      this.pruneRecentlyProcessed();
+    }, 60_000);
+    this.cleanupTimer.unref();
+
     console.log(`[ScreenshotWatcher] Monitorando pasta: ${this.screenshotsDir}`);
   }
 
   async stop(): Promise<void> {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+    this.recentlyProcessed.clear();
     if (!this.watcher) return;
     await this.watcher.close();
     this.watcher = null;
@@ -60,8 +86,12 @@ export class ScreenshotWatcher extends EventEmitter {
     }
 
     const now = Date.now();
+    if (this.recentlyProcessed.size > 200) {
+      this.pruneRecentlyProcessed(now);
+    }
+
     const last = this.recentlyProcessed.get(filePath) || 0;
-    if (now - last < 2_000) {
+    if (now - last < DEDUPE_TTL_MS) {
       return;
     }
     this.recentlyProcessed.set(filePath, now);

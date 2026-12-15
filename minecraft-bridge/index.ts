@@ -6,7 +6,7 @@ export * from './protocol.js';
 export * from './bridgeServer.js';
 export * from './screenshotWatcher.js';
 export * from './desktopCapture.js';
-export * from './mineflayerConnector.js';
+export * from './logReader.js';
 export * from './bridgeAgent.js';
 
 const isDirectExecution =
@@ -21,14 +21,10 @@ if (isDirectExecution) {
     captureMode: config.captureMode,
     watchAutoAnalyze: config.watchScreenshotsAutoAnalyze,
     hotkeyPort: config.bridgeHotkeyPort,
-    mineflayer: {
-      enabled: config.mineflayerEnabled,
-      host: config.mineflayerHost,
-      port: config.mineflayerPort,
-      username: config.mineflayerUsername,
-      version: config.mineflayerVersion,
-      logPath: config.minecraftLogPath || undefined,
-    },
+    logPath: config.minecraftLogPath || undefined,
+    maxImageWidth: config.visionMaxWidth,
+    maxImageHeight: config.visionMaxHeight,
+    imageQuality: config.visionImageQuality,
   });
 
   agent.start().catch((err) => {

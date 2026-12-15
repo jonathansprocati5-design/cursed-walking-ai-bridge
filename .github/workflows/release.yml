@@ -18,12 +18,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ github.event.release.tag_name || github.event.inputs.tag || 'main' }}
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '22'
           cache: 'npm'
@@ -44,7 +44,7 @@ jobs:
           ZIP_NAME="cursed-walking-ai-bridge-${RELEASE_TAG}.zip"
           mkdir -p /tmp/pkg
           cp -r dist knowledge-base ai-core discord-bot minecraft-bridge types tests \
-            package.json package-lock.json tsconfig.json .env.example README.md LICENSE \
+            package.json package-lock.json tsconfig.json .env.example .gitattributes README.md LICENSE \
             iniciar-bot.bat atalho-f10.bat /tmp/pkg/
           (cd /tmp && mv pkg cursed-walking-ai-bridge && zip -r "${GITHUB_WORKSPACE}/${ZIP_NAME}" cursed-walking-ai-bridge)
           ls -lh "${ZIP_NAME}"

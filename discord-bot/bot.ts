@@ -1,7 +1,10 @@
 import {
   Client,
   EmbedBuilder,
+  Events,
   GatewayIntentBits,
+  MessageFlags,
+  type ButtonInteraction,
   type ChatInputCommandInteraction,
   type GuildMember,
   type Message,
@@ -10,14 +13,46 @@ import {
 import { assertDiscordConfig } from '../ai-core/config.js';
 import type { GeminiClient } from '../ai-core/geminiClient.js';
 import type { KnowledgeBase } from '../ai-core/knowledgeBase.js';
-import type { AppConfig } from '../ai-core/types.js';
+import type { AppConfig, VoiceMode } from '../ai-core/types.js';
 import type { BridgeServer } from '../minecraft-bridge/bridgeServer.js';
 import { formatTelemetrySummary } from '../minecraft-bridge/protocol.js';
 import type { AudioCoordinator } from './audioCoordinator.js';
-import { registerSlashCommands } from './commands.js';
+import { VOICE_BUTTON_IDS, buildVoiceControlRow, registerSlashCommands } from './commands.js';
 import { formatDuration, type MusicManager } from './musicManager.js';
 import type { VisionHandler } from './visionHandler.js';
 import type { VoiceSessionManager } from './voiceSessionManager.js';
+
+export function splitDiscordMessage(text: string, maxLen = 1950): string[] {
+  const cleaned = String(text || '').trim();
+  if (!cleaned) return [''];
+  if (cleaned.length <= maxLen) return [cleaned];
+
+  const chunks: string[] = [];
+  let remaining = cleaned;
+
+  while (remaining.length > 0) {
+    if (remaining.length <= maxLen) {
+      chunks.push(remaining);
+      break;
+    }
+
+    let cut = remaining.lastIndexOf('\n\n', maxLen);
+    if (cut < Math.floor(maxLen * 0.3)) {
+      cut = remaining.lastIndexOf('\n', maxLen);
+    }
+    if (cut < Math.floor(maxLen * 0.25)) {
+      cut = remaining.lastIndexOf(' ', maxLen);
+    }
+    if (cut <= 0) {
+      cut = maxLen;
+    }
+
+    chunks.push(remaining.slice(0, cut).trimEnd());
+    remaining = remaining.slice(cut).trimStart();
+  }
+
+  return chunks;
+}
 
 export class DiscordBotApp {
   private readonly config: AppConfig;
@@ -82,25 +117,65 @@ export class DiscordBotApp {
   }
 
   private bindDiscordEvents(): void {
-    this.client.once('ready', () => {
+    this.client.once(Events.ClientReady, () => {
       console.log(`[DiscordBot] Conectado como ${this.client.user?.tag}`);
     });
 
-    this.client.on('error', (err) => {
+    this.client.on(Events.Error, (err) => {
       console.error('[DiscordBot] Erro no cliente Discord:', err.message);
     });
 
-    this.client.on('interactionCreate', (interaction) => {
-      if (!interaction.isChatInputCommand()) return;
-      this.handleSlashCommand(interaction).catch((err) => {
-        console.error('[DiscordBot] Erro inesperado em slash command:', err);
-      });
+    this.client.on(Events.VoiceStateUpdate, (oldState, newState) => {
+      this.voiceManager.handleVoiceStateUpdate(this.client.user?.id, oldState, newState);
     });
 
-    this.client.on('messageCreate', (message) => {
-      this.handleTextMessage(message).catch((err) => {
+    this.client.on(Events.InteractionCreate, async (interaction) => {
+      if (interaction.isButton()) {
+        try {
+          await this.handleButtonInteraction(interaction);
+        } catch (err) {
+          console.error('[DiscordBot] Erro em botao:', err);
+          const msg = `❌ ${err instanceof Error ? err.message.slice(0, 300) : 'Erro ao processar acao.'}`;
+          if (!interaction.replied && !interaction.deferred) {
+            await interaction.reply({ content: msg, flags: MessageFlags.Ephemeral }).catch(() => {});
+          }
+        }
+        return;
+      }
+
+      if (!interaction.isChatInputCommand()) return;
+
+      try {
+        await this.handleSlashCommand(interaction);
+      } catch (err) {
+        console.error('[DiscordBot] Erro em slash command:', err);
+        const errText = `❌ ${
+          err instanceof Error ? err.message.slice(0, 350) : 'Erro inesperado ao consultar a IA.'
+        }`;
+        if (interaction.deferred || interaction.replied) {
+          await interaction.editReply({ content: errText }).catch(async () => {
+            await interaction
+              .followUp({ content: errText, flags: MessageFlags.Ephemeral })
+              .catch(() => {});
+          });
+        } else {
+          await interaction
+            .reply({ content: errText, flags: MessageFlags.Ephemeral })
+            .catch(() => {});
+        }
+      }
+    });
+
+    this.client.on(Events.MessageCreate, async (message) => {
+      try {
+        await this.handleTextMessage(message);
+      } catch (err) {
         console.error('[DiscordBot] Erro ao processar mensagem:', err);
-      });
+        const errText = `❌ ${
+          err instanceof Error ? err.message.slice(0, 350) : 'Erro ao consultar a IA Gemini.'
+        }`;
+        await message.reply(errText).catch(() => {});
+      }
     });
   }
 
@@ -114,6 +189,14 @@ export class DiscordBotApp {
     });
 
     this.bridgeServer.on('gameEvent', async (evt) => {
+      if (evt.eventType === 'ptt_trigger') {
+        const armed = this.voiceManager.armDefaultUser();
+        if (!armed.armed) {
+          console.warn('[DiscordBot] Hotkey PTT recebido, mas nao foi possivel armar:', armed.reason);
+        }
+        return;
+      }
+
       if (evt.eventType === 'horde_warning' || evt.eventType === 'chat_command') {
         const ch = await this.resolveVisionChannel();
         if (ch && 'send' in ch) {
@@ -135,6 +218,39 @@ export class DiscordBotApp {
       }
     }
     return this.lastActiveTextChannel;
+  }
+
+  private async handleButtonInteraction(interaction: ButtonInteraction): Promise<void> {
+    const guildId = interaction.guildId;
+    if (!guildId) return;
+
+    if (interaction.customId === VOICE_BUTTON_IDS.PTT_TALK) {
+      const member = interaction.member as GuildMember | null;
+      if (!member?.voice.channel || !this.voiceManager.hasActiveSession(guildId)) {
+        await interaction.reply({
+          content: '⚠️ Entre na mesma call de voz do bot para usar Push-to-Talk.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      const res = this.voiceManager.armUserForSingleUtterance(guildId, interaction.user.id);
+      await interaction.reply({
+        content: res.armed
+          ? '🎙️ Microfone armado por 15s! Pode falar sua pergunta agora.'
+          : `⚠️ ${res.reason || 'Nao foi possivel armar o microfone.'}`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (interaction.customId === VOICE_BUTTON_IDS.TTS_STOP) {
+      this.voiceManager.stopSpeaking(guildId);
+      await interaction.reply({
+        content: '⏹️ Fala da IA interrompida.',
+        flags: MessageFlags.Ephemeral,
+      });
+    }
   }
 
   private async handleTextMessage(message: Message): Promise<void> {
@@ -243,11 +359,18 @@ export class DiscordBotApp {
         });
 
         const formatted = `${reply}\n\n*Fontes KB: ${ragSources.join(', ') || 'base'}*`;
-        await interaction.editReply(formatted.slice(0, 1990));
+        const chunks = splitDiscordMessage(formatted, 1950);
 
-        if (falarNaCall && guildId && this.voiceManager.hasActiveSession(guildId)) {
-          this.voiceManager.speakText(guildId, reply).catch(() => {});
+        const ttsPromise =
+          falarNaCall && guildId && this.voiceManager.hasActiveSession(guildId)
+            ? this.voiceManager.speakText(guildId, reply).catch(() => {})
+            : Promise.resolve();
+
+        await interaction.editReply(chunks[0]);
+        for (let i = 1; i < chunks.length; i++) {
+          await interaction.followUp(chunks[i]);
         }
+        await ttsPromise;
         return;
       }
 
@@ -255,7 +378,10 @@ export class DiscordBotApp {
         const sessionId = `text:${guildId || interaction.channelId}:${interaction.channelId}`;
         this.gemini.clearHistory(sessionId);
         if (guildId) this.gemini.clearHistory(`voice:${guildId}`);
-        await interaction.reply({ content: '🧹 Memoria da conversa limpa para este canal.', ephemeral: true });
+        await interaction.reply({
+          content: '🧹 Memoria da conversa limpa para este canal.',
+          flags: MessageFlags.Ephemeral,
+        });
         return;
       }
 
@@ -263,21 +389,65 @@ export class DiscordBotApp {
         if (!guildId || !member?.voice.channel) {
           await interaction.reply({
             content: '⚠️ Entre primeiro em um canal de voz antes de usar `/join`.',
-            ephemeral: true,
+            flags: MessageFlags.Ephemeral,
           });
           return;
         }
         await interaction.deferReply();
-        await this.voiceManager.joinChannel(member.voice.channel, interaction.channel || undefined);
-        await interaction.editReply(
-          `🎙️ Conectado em **${member.voice.channel.name}**! Modo de voz: \`${this.config.voiceMode}\` | TTS: \`${this.voiceManager.isTtsEnabled(guildId) ? 'ON' : 'OFF'}\`.`
+        await this.voiceManager.joinChannel(
+          member.voice.channel,
+          interaction.channel || undefined,
+          interaction.user.id
         );
+        await interaction.editReply({
+          content: `🎙️ Conectado em **${member.voice.channel.name}**! Modo: \`${this.voiceManager.getVoiceMode()}\` | TTS: \`${this.voiceManager.isTtsEnabled(guildId) ? 'ON (streaming)' : 'OFF'}\`.\nUse o botao abaixo, \`/falar\` ou \`F9\` (no PC) para falar rapidamente sem capturar conversa normal.`,
+          components: [buildVoiceControlRow()],
+        });
+        return;
+      }
+
+      case 'falar': {
+        if (!guildId || !this.voiceManager.hasActiveSession(guildId)) {
+          await interaction.reply({
+            content: '⚠️ Entre em uma call com `/join` primeiro.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+        if (!member?.voice.channel) {
+          await interaction.reply({
+            content: '⚠️ Voce precisa estar no canal de voz para falar com a IA.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+        const armed = this.voiceManager.armUserForSingleUtterance(guildId, interaction.user.id);
+        await interaction.reply({
+          content: armed.armed
+            ? '🎙️ Microfone armado por 15s! Pode fazer sua pergunta agora.'
+            : `⚠️ ${armed.reason || 'Nao foi possivel abrir o microfone.'}`,
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      case 'voice-mode': {
+        const modo = interaction.options.getString('modo', true) as VoiceMode;
+        this.voiceManager.setVoiceMode(modo);
+        await interaction.reply({
+          content: `🎛️ Modo de voz atualizado para **\`${modo}\`**${
+            modo === 'ptt' ? ' (Push-to-Talk via botao / `/falar` / `F9`).' : '.'
+          }`,
+        });
         return;
       }
 
       case 'leave': {
         if (!guildId || !this.voiceManager.hasActiveSession(guildId)) {
-          await interaction.reply({ content: 'Nao estou conectado em nenhuma call.', ephemeral: true });
+          await interaction.reply({
+            content: 'Nao estou conectado em nenhuma call.',
+            flags: MessageFlags.Ephemeral,
+          });
           return;
         }
         this.voiceManager.leaveChannel(guildId);
@@ -289,7 +459,10 @@ export class DiscordBotApp {
         if (!guildId) return;
         const ativar = interaction.options.getBoolean('ativar', true);
         if (!this.voiceManager.hasActiveSession(guildId)) {
-          await interaction.reply({ content: 'Entre em uma call com `/join` primeiro.', ephemeral: true });
+          await interaction.reply({
+            content: 'Entre em uma call com `/join` primeiro.',
+            flags: MessageFlags.Ephemeral,
+          });
           return;
         }
         this.voiceManager.setTtsEnabled(guildId, ativar);
@@ -301,7 +474,7 @@ export class DiscordBotApp {
         if (!guildId || !member?.voice.channel) {
           await interaction.reply({
             content: '⚠️ Entre em um canal de voz primeiro para tocar musica.',
-            ephemeral: true,
+            flags: MessageFlags.Ephemeral,
           });
           return;
         }
@@ -309,7 +482,8 @@ export class DiscordBotApp {
         const query = interaction.options.getString('busca', true);
         const connection = await this.voiceManager.joinChannel(
           member.voice.channel,
-          interaction.channel || undefined
+          interaction.channel || undefined,
+          interaction.user.id
         );
         try {
           const result = await this.musicManager.enqueue({
@@ -408,8 +582,8 @@ export class DiscordBotApp {
           await interaction.editReply('📸 Captura recebida da ponte Minecraft! Analisando...');
           await this.visionHandler.analyzeAndPublish({
             imageBuffer: Buffer.from(captured.imageBase64, 'base64'),
-            mimeType: captured.mimeType || 'image/png',
-            filename: captured.filename || 'bridge-capture.png',
+            mimeType: captured.mimeType || 'image/jpeg',
+            filename: captured.filename || 'bridge-capture.jpg',
             userQuestion: pergunta,
             sourceLabel: '/screenshot (Minecraft Bridge)',
             channel: interaction.channel!,
@@ -452,7 +626,9 @@ export class DiscordBotApp {
             },
             {
               name: 'Voz na Call',
-              value: inCall ? `Conectado (TTS falando: ${speaking ? 'Sim' : 'Nao'})` : 'Desconectado',
+              value: inCall
+                ? `Conectado (${this.voiceManager.getVoiceMode()}, TTS: ${speaking ? 'Falando' : 'Pronto'})`
+                : `Desconectado (Modo: ${this.voiceManager.getVoiceMode()})`,
               inline: true,
             },
             {
@@ -470,25 +646,7 @@ export class DiscordBotApp {
 }
 
 async function sendChunkedReply(message: Message, text: string): Promise<void> {
-  const maxLen = 1950;
-  if (text.length <= maxLen) {
-    await message.reply(text);
-    return;
-  }
-
-  const chunks: string[] = [];
-  let remaining = text;
-  while (remaining.length > 0) {
-    if (remaining.length <= maxLen) {
-      chunks.push(remaining);
-      break;
-    }
-    let cut = remaining.lastIndexOf('\n', maxLen);
-    if (cut < 400) cut = maxLen;
-    chunks.push(remaining.slice(0, cut));
-    remaining = remaining.slice(cut).trimStart();
-  }
-
+  const chunks = splitDiscordMessage(text, 1950);
   for (let i = 0; i < chunks.length; i++) {
     if (i === 0) await message.reply(chunks[i]);
     else if ('send' in message.channel) await message.channel.send(chunks[i]);

@@ -4,12 +4,12 @@ import { KnowledgeBase } from '../ai-core/knowledgeBase.js';
 import { SpeechService } from '../ai-core/speechService.js';
 import { BridgeAgent } from '../minecraft-bridge/bridgeAgent.js';
 import { BridgeServer } from '../minecraft-bridge/bridgeServer.js';
+import { formatTelemetrySummary } from '../minecraft-bridge/protocol.js';
 import { AudioCoordinator } from './audioCoordinator.js';
 import { DiscordBotApp } from './bot.js';
 import { MusicManager } from './musicManager.js';
 import { VisionHandler } from './visionHandler.js';
 import { VoiceSessionManager } from './voiceSessionManager.js';
-import { formatTelemetrySummary } from '../minecraft-bridge/protocol.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -19,6 +19,20 @@ async function main(): Promise<void> {
   console.log(
     `[KnowledgeBase] ${chunkCount} trechos carregados de ${knowledgeBase.getSourceFiles().length} arquivos.`
   );
+
+  if (
+    config.ragEmbeddingsEnabled &&
+    config.geminiApiKey &&
+    !config.geminiApiKey.includes('COLE_SUA_')
+  ) {
+    knowledgeBase.configureEmbeddings({
+      apiKey: config.geminiApiKey,
+      apiBaseUrl: config.geminiApiBaseUrl,
+      model: config.geminiEmbeddingModel,
+      enabled: true,
+    });
+    knowledgeBase.warmupEmbeddings().catch(() => {});
+  }
 
   const gemini = new GeminiClient(config, knowledgeBase);
   const speech = new SpeechService(config);
@@ -64,14 +78,10 @@ async function main(): Promise<void> {
       watchAutoAnalyze: config.watchScreenshotsAutoAnalyze,
       hotkeyPort: config.bridgeHotkeyPort,
       clientName: 'local-embedded-agent',
-      mineflayer: {
-        enabled: config.mineflayerEnabled,
-        host: config.mineflayerHost,
-        port: config.mineflayerPort,
-        username: config.mineflayerUsername,
-        version: config.mineflayerVersion,
-        logPath: config.minecraftLogPath || undefined,
-      },
+      logPath: config.minecraftLogPath || undefined,
+      maxImageWidth: config.visionMaxWidth,
+      maxImageHeight: config.visionMaxHeight,
+      imageQuality: config.visionImageQuality,
     });
     await localAgent.start();
   }

@@ -20,22 +20,90 @@ interface GeminiPart {
 
 interface GeminiResponse {
   candidates?: Array<{
+    finishReason?: string;
     content?: {
       parts?: GeminiPart[];
     };
   }>;
+  promptFeedback?: {
+    blockReason?: string;
+  };
   error?: {
     message?: string;
     code?: number;
   };
 }
 
-const MAX_HISTORY_TURNS = 20;
+interface SessionHistory {
+  turns: ChatTurn[];
+  updatedAt: number;
+}
+
+export type ThinkingConfig = { thinkingBudget: number } | { thinkingLevel: 'MINIMAL' | 'LOW' };
+
+const MAX_SESSIONS = 100;
+const SESSION_TTL_MS = 30 * 60_000;
+const MAX_STORED_TURN_CHARS = 900;
+
+export class GeminiRequestError extends Error {
+  readonly retryable: boolean;
+
+  constructor(message: string, retryable: boolean) {
+    super(message);
+    this.name = 'GeminiRequestError';
+    this.retryable = retryable;
+  }
+}
+
+/**
+ * Configura thinking minimo/desligado compativel com cada geracao Gemini:
+ * - gemini-2.5*: usa thinkingBudget: 0 (thinkingLevel gera HTTP 400).
+ * - gemini-3.5-flash-lite / 3.6-flash / 3.1-flash-lite / 3-flash: thinkingLevel: 'MINIMAL'
+ *   (thinkingBudget: 0 gera HTTP 400 nestes modelos).
+ * - gemini-3.8-flash / gemini-4*: thinkingLevel: 'LOW' (nao suportam MINIMAL).
+ */
+export function resolveFastThinkingConfig(modelName: string): ThinkingConfig | undefined {
+  const m = String(modelName || '').trim().toLowerCase();
+  if (!m) return undefined;
+
+  if (/^gemini-2\.5/.test(m)) {
+    return { thinkingBudget: 0 };
+  }
+
+  if (/^gemini-[34]/.test(m)) {
+    const supportsMinimal =
+      m.includes('flash-lite') || /^gemini-3(?:\.1|\.5|\.6)?-flash/.test(m);
+    return { thinkingLevel: supportsMinimal ? 'MINIMAL' : 'LOW' };
+  }
+
+  return undefined;
+}
+
+function buildGenerationConfig(
+  modelName: string,
+  maxOutputTokens: number,
+  legacyTemperature?: number
+): Record<string, unknown> {
+  const cfg: Record<string, unknown> = {
+    maxOutputTokens,
+  };
+
+  if (/^gemini-2\./i.test(modelName) && typeof legacyTemperature === 'number') {
+    cfg.temperature = legacyTemperature;
+  }
+
+  const thinkingConfig = resolveFastThinkingConfig(modelName);
+  if (thinkingConfig) {
+    cfg.thinkingConfig = thinkingConfig;
+  }
+
+  return cfg;
+}
 
 export class GeminiClient {
   private readonly config: AppConfig;
   private readonly knowledgeBase: KnowledgeBase;
-  private readonly histories = new Map<string, ChatTurn[]>();
+  private readonly histories = new Map<string, SessionHistory>();
 
   constructor(config: AppConfig, knowledgeBase: KnowledgeBase) {
     this.config = config;
@@ -47,7 +115,26 @@ export class GeminiClient {
   }
 
   getHistory(sessionId: string): ChatTurn[] {
-    return [...(this.histories.get(sessionId) || [])];
+    const entry = this.histories.get(sessionId);
+    if (!entry) return [];
+    if (Date.now() - entry.updatedAt > SESSION_TTL_MS) {
+      this.histories.delete(sessionId);
+      return [];
+    }
+    return [...entry.turns];
+  }
+
+  private pruneHistories(now = Date.now()): void {
+    for (const [key, session] of this.histories.entries()) {
+      if (now - session.updatedAt > SESSION_TTL_MS) {
+        this.histories.delete(key);
+      }
+    }
+    while (this.histories.size >= MAX_SESSIONS) {
+      const oldestKey = this.histories.keys().next().value;
+      if (!oldestKey) break;
+      this.histories.delete(oldestKey);
+    }
   }
 
   async chat(
@@ -60,7 +147,11 @@ export class GeminiClient {
     const mode = options?.mode || 'text';
     const { contextText, sources } = await this.knowledgeBase.retrieveContext(
       userMessage,
-      this.config.ragTopK
+      this.config.ragTopK,
+      {
+        fastLocalOnly: mode === 'voice',
+        maxChars: mode === 'voice' ? 1200 : 2800,
+      }
     );
 
     const systemPrompt = buildCursedWalkingSystemPrompt(
@@ -69,9 +160,20 @@ export class GeminiClient {
       options?.telemetryContext
     );
 
-    const history = this.histories.get(sessionId) || [];
+    const maxTurns =
+      mode === 'voice'
+        ? Math.min(6, this.config.chatMaxHistoryTurns)
+        : this.config.chatMaxHistoryTurns;
+
+    const existingTurns = this.getHistory(sessionId).slice(-Math.max(0, maxTurns - 2));
+    // Garante que o ultimo turno anterior seja valido (nao termine com prefill pendente)
+    const sanitizedHistory =
+      existingTurns.length > 0 && existingTurns[existingTurns.length - 1].role === 'user'
+        ? existingTurns.slice(0, -1)
+        : existingTurns;
+
     const contents = [
-      ...history.map((turn) => ({
+      ...sanitizedHistory.map((turn) => ({
         role: turn.role,
         parts: [{ text: turn.text }],
       })),
@@ -86,31 +188,49 @@ export class GeminiClient {
         parts: [{ text: systemPrompt }],
       },
       contents,
-      generationConfig: {
-        temperature: mode === 'voice' ? 0.55 : 0.65,
-        maxOutputTokens: mode === 'voice' ? 300 : 1400,
-      },
+      generationConfig: buildGenerationConfig(
+        this.config.geminiModel,
+        mode === 'voice' ? 300 : 1200,
+        mode === 'voice' ? 0.55 : 0.65
+      ),
     };
 
-    const reply = await this.callGenerateContent(this.config.geminiModel, payload);
+    const reply = await this.callGenerateContent(this.config.geminiModel, payload, {
+      retries: 1,
+      timeoutMs: mode === 'voice' ? 12_000 : 20_000,
+    });
 
-    const updatedHistory: ChatTurn[] = [
-      ...history,
-      { role: 'user' as const, text: userMessage, timestamp: Date.now() },
-      { role: 'model' as const, text: reply, timestamp: Date.now() },
-    ].slice(-MAX_HISTORY_TURNS);
+    const now = Date.now();
+    this.pruneHistories(now);
+    const updatedTurns: ChatTurn[] = [
+      ...sanitizedHistory,
+      {
+        role: 'user' as const,
+        text: userMessage.slice(0, MAX_STORED_TURN_CHARS),
+        timestamp: now,
+      },
+      {
+        role: 'model' as const,
+        text: reply.slice(0, MAX_STORED_TURN_CHARS),
+        timestamp: now,
+      },
+    ].slice(-maxTurns);
 
-    this.histories.set(sessionId, updatedHistory);
+    this.histories.delete(sessionId);
+    this.histories.set(sessionId, { turns: updatedTurns, updatedAt: now });
     return { reply, ragSources: sources };
   }
 
   async analyzeScreenshot(request: VisionAnalysisRequest): Promise<VisionAnalysisResult> {
     assertGeminiConfig(this.config);
 
-    const ragQuery = `${request.userQuestion || ''} bug erro craft horda infeccao tacz depths`;
+    const ragQuery = request.userQuestion?.trim()
+      ? request.userQuestion.trim()
+      : 'bug erro craft horda infeccao tacz depths';
     const { contextText, sources } = await this.knowledgeBase.retrieveContext(
       ragQuery,
-      this.config.ragTopK
+      this.config.ragTopK,
+      { maxChars: 2000 }
     );
 
     const visionPrompt = buildVisionAnalysisPrompt(
@@ -127,20 +247,20 @@ export class GeminiClient {
             { text: visionPrompt },
             {
               inlineData: {
-                mimeType: request.mimeType || 'image/png',
+                mimeType: request.mimeType || 'image/jpeg',
                 data: request.imageBuffer.toString('base64'),
               },
             },
           ],
         },
       ],
-      generationConfig: {
-        temperature: 0.4,
-        maxOutputTokens: 1200,
-      },
+      generationConfig: buildGenerationConfig(this.config.geminiModel, 950, 0.4),
     };
 
-    const rawText = await this.callGenerateContent(this.config.geminiModel, payload);
+    const rawText = await this.callGenerateContent(this.config.geminiModel, payload, {
+      retries: 1,
+      timeoutMs: 22_000,
+    });
     const { summary, spokenSummary } = splitVisionSummary(rawText);
 
     return {
@@ -151,8 +271,14 @@ export class GeminiClient {
     };
   }
 
-  private async callGenerateContent(model: string, payload: unknown, retries = 2): Promise<string> {
+  private async callGenerateContent(
+    model: string,
+    payload: unknown,
+    options?: { retries?: number; timeoutMs?: number }
+  ): Promise<string> {
     const url = `${this.config.geminiApiBaseUrl}/models/${encodeURIComponent(model)}:generateContent`;
+    const retries = options?.retries ?? 1;
+    const timeoutMs = options?.timeoutMs ?? 20_000;
 
     let lastError: Error | null = null;
     for (let attempt = 0; attempt <= retries; attempt++) {
@@ -164,23 +290,21 @@ export class GeminiClient {
             'x-goog-api-key': this.config.geminiApiKey,
           },
           body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(45_000),
+          signal: AbortSignal.timeout(timeoutMs),
         });
 
         if (!res.ok) {
           const errBody = await res.text().catch(() => '');
-          const retryable = res.status === 429 || res.status >= 500;
-          const err = new Error(`Gemini HTTP ${res.status}: ${errBody.slice(0, 300)}`);
-          if (retryable && attempt < retries) {
-            lastError = err;
-            await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
-            continue;
-          }
-          throw err;
+          const retryable = res.status === 408 || res.status === 429 || res.status >= 500;
+          throw new GeminiRequestError(
+            `Gemini HTTP ${res.status}: ${errBody.slice(0, 300)}`,
+            retryable
+          );
         }
 
         const data = (await res.json()) as GeminiResponse;
-        const parts = data.candidates?.[0]?.content?.parts || [];
+        const candidate = data.candidates?.[0];
+        const parts = candidate?.content?.parts || [];
         const text = parts
           .filter((p) => typeof p.text === 'string' && !p.thought)
           .map((p) => p.text)
@@ -188,13 +312,23 @@ export class GeminiClient {
           .trim();
 
         if (!text) {
-          throw new Error('A API Gemini retornou uma resposta vazia.');
+          const reason = candidate?.finishReason || data.promptFeedback?.blockReason;
+          const suffix = reason ? ` (finishReason=${reason})` : '';
+          throw new GeminiRequestError(
+            `A API Gemini retornou uma resposta vazia${suffix}.`,
+            false
+          );
         }
         return text;
       } catch (err) {
-        lastError = err instanceof Error ? err : new Error(String(err));
+        const errorObj = err instanceof Error ? err : new Error(String(err));
+        lastError = errorObj;
+
+        if (errorObj instanceof GeminiRequestError && !errorObj.retryable) {
+          throw errorObj;
+        }
         if (attempt < retries) {
-          await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+          await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
           continue;
         }
       }

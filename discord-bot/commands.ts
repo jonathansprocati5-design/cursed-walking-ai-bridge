@@ -1,7 +1,31 @@
-import { fileURLToPath } from 'node:url';
-import { REST, Routes, SlashCommandBuilder } from 'discord.js';
-import { assertDiscordConfig, loadConfig } from '../ai-core/config.js';
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  REST,
+  Routes,
+  SlashCommandBuilder,
+} from 'discord.js';
+import { assertDiscordConfig } from '../ai-core/config.js';
 import type { AppConfig } from '../ai-core/types.js';
+
+export const VOICE_BUTTON_IDS = {
+  PTT_TALK: 'cw_ptt_talk',
+  TTS_STOP: 'cw_tts_stop',
+};
+
+export function buildVoiceControlRow(): ActionRowBuilder<ButtonBuilder> {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(VOICE_BUTTON_IDS.PTT_TALK)
+      .setLabel('🎙️ Falar com IA')
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId(VOICE_BUTTON_IDS.TTS_STOP)
+      .setLabel('⏹️ Parar Fala')
+      .setStyle(ButtonStyle.Danger)
+  );
+}
 
 export const SLASH_COMMANDS = [
   new SlashCommandBuilder()
@@ -33,6 +57,25 @@ export const SLASH_COMMANDS = [
   new SlashCommandBuilder()
     .setName('join')
     .setDescription('Conecta o bot ao seu canal de voz atual para conversa e musica.'),
+
+  new SlashCommandBuilder()
+    .setName('falar')
+    .setDescription('Abre o microfone da IA por 15s para sua proxima pergunta na call (Push-to-Talk).'),
+
+  new SlashCommandBuilder()
+    .setName('voice-mode')
+    .setDescription('Define como o bot escuta a call de voz (padrao: Push-to-Talk).')
+    .addStringOption((opt) =>
+      opt
+        .setName('modo')
+        .setDescription('Modo de captura de voz')
+        .setRequired(true)
+        .addChoices(
+          { name: 'Push-to-Talk (Botao / /falar / F9 — mais rapido e sem custo ocioso)', value: 'ptt' },
+          { name: 'Palavra-chave (Wake Word apos VAD local)', value: 'wakeword' },
+          { name: 'Sempre ouvindo (VAD local)', value: 'always' }
+        )
+    ),
 
   new SlashCommandBuilder()
     .setName('leave')
@@ -112,17 +155,4 @@ export async function registerSlashCommands(config: AppConfig): Promise<void> {
     });
     console.log(`[Commands] ${SLASH_COMMANDS.length} comandos registrados globalmente.`);
   }
-}
-
-const isCliRegister =
-  process.argv[1] &&
-  fileURLToPath(import.meta.url) === process.argv[1] &&
-  process.argv.includes('--register');
-
-if (isCliRegister) {
-  const config = loadConfig();
-  registerSlashCommands(config).catch((err) => {
-    console.error('[Commands] Falha ao registrar comandos:', err);
-    process.exit(1);
-  });
 }
