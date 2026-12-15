@@ -50,10 +50,62 @@ function isHttpUrl(input: string): boolean {
   return /^https?:\/\/\S+$/i.test(input.trim());
 }
 
+function isPrivateIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4 || parts.some((p) => !/^\d{1,3}$/.test(p))) return false;
+  const [a, b] = parts.map(Number);
+  if (parts.some((p) => Number(p) > 255)) return false;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
+  );
+}
+
+/**
+ * Bloqueia apenas destinos locais/privados (IP literal ou localhost).
+ * Sites publicos arbitrarios continuam permitidos para facilitar testes.
+ */
+export function isBlockedMusicUrl(input: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(input.trim());
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return true;
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
+  if (isPrivateIpv4(host)) return true;
+  if (host.includes(':')) {
+    if (host === '::1' || host === '::') return true;
+    if (/^fe[89ab]/.test(host)) return true; // fe80::/10 link-local
+    if (/^f[cd]/.test(host)) return true; // fc00::/7 unique-local
+    const mapped = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped && isPrivateIpv4(mapped[1])) return true;
+  }
+  return false;
+}
+
+const MAX_RESOLVE_STDOUT_BYTES = 5 * 1024 * 1024;
+const MAX_STDERR_TAIL_CHARS = 64 * 1024;
+
+function appendTail(current: string, chunk: string, maxChars: number): string {
+  const next = current + chunk;
+  return next.length > maxChars ? next.slice(next.length - maxChars) : next;
+}
+
 export class MusicManager {
   private readonly config: AppConfig;
   private readonly coordinator: AudioCoordinator;
   private readonly states = new Map<string, GuildMusicState>();
+  private readonly guildVolumes = new Map<string, number>();
 
   constructor(config: AppConfig, coordinator: AudioCoordinator) {
     this.config = config;
@@ -71,7 +123,7 @@ export class MusicManager {
       return {
         currentTrack: null,
         queue: [],
-        volumePercent: this.config.musicDefaultVolume,
+        volumePercent: this.guildVolumes.get(guildId) ?? this.config.musicDefaultVolume,
         paused: false,
       };
     }
@@ -164,6 +216,8 @@ export class MusicManager {
 
   setVolume(guildId: string, percent: number): number {
     const clamped = Math.max(0, Math.min(150, Math.round(percent)));
+    // Persiste mesmo antes do primeiro /play, para valer na proxima faixa.
+    this.guildVolumes.set(guildId, clamped);
     const state = this.states.get(guildId);
     if (state) {
       state.volumePercent = clamped;
@@ -216,17 +270,19 @@ export class MusicManager {
       currentTrack: null,
       currentResource: null,
       activeProcesses: [],
-      volumePercent: this.config.musicDefaultVolume,
+      volumePercent: this.guildVolumes.get(guildId) ?? this.config.musicDefaultVolume,
       pausedByUser: false,
       pausedForTts: false,
     };
 
     player.on(AudioPlayerStatus.Idle, () => {
-      if (state.pausedForTts) return;
+      // Sempre limpa a faixa encerrada (ex.: /skip durante o TTS); se o TTS
+      // estiver falando, apenas adia o playNext para o onResumeMusic.
       this.killActiveProcesses(state);
       state.currentTrack = null;
       state.currentResource = null;
       state.pausedByUser = false;
+      if (state.pausedForTts) return;
       this.playNext(state).catch((err) => {
         console.error('[MusicManager] Erro ao tocar proxima musica:', err);
       });
@@ -243,6 +299,7 @@ export class MusicManager {
           .send(`⚠️ Erro ao reproduzir **${failedTitle}**, avancando para a proxima...`)
           .catch(() => {});
       }
+      if (state.pausedForTts) return;
       this.playNext(state).catch(() => {});
     });
 
@@ -281,6 +338,9 @@ export class MusicManager {
       throw new Error('Informe o nome da musica ou um link.');
     }
 
+    if (isHttpUrl(query) && isBlockedMusicUrl(query)) {
+      throw new Error('URL para endereco local/privado nao e permitida.');
+    }
     const target = isHttpUrl(query) ? query : `ytsearch1:${query}`;
     const args = [
       '--dump-single-json',
@@ -302,37 +362,63 @@ export class MusicManager {
       });
 
       let stdout = '';
+      let stdoutBytes = 0;
       let stderr = '';
+      let settled = false;
+      const failOnce = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      };
       const timer = setTimeout(() => {
         try {
           proc.kill('SIGTERM');
+          setTimeout(() => {
+            try {
+              proc.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+          }, 3_000).unref();
         } catch {
           // ignore
         }
-        reject(new Error('Tempo esgotado buscando a musica via yt-dlp.'));
+        failOnce(new Error('Tempo esgotado buscando a musica via yt-dlp.'));
       }, 25_000);
 
-      proc.stdout.on('data', (d) => {
+      proc.stdout.on('data', (d: Buffer) => {
+        stdoutBytes += d.length;
+        if (stdoutBytes > MAX_RESOLVE_STDOUT_BYTES) {
+          try {
+            proc.kill('SIGTERM');
+          } catch {
+            // ignore
+          }
+          failOnce(new Error('Resposta do yt-dlp grande demais.'));
+          return;
+        }
         stdout += d.toString('utf8');
       });
-      proc.stderr.on('data', (d) => {
-        stderr += d.toString('utf8');
+      proc.stderr.on('data', (d: Buffer) => {
+        stderr = appendTail(stderr, d.toString('utf8'), MAX_STDERR_TAIL_CHARS);
       });
 
       proc.on('error', (err: NodeJS.ErrnoException) => {
-        clearTimeout(timer);
         if (err.code === 'ENOENT') {
-          reject(
+          failOnce(
             new Error(
               `Executavel '${ytdlpBin}' nao encontrado! Instale o yt-dlp e o ffmpeg no sistema ou configure YTDLP_PATH no .env.`
             )
           );
           return;
         }
-        reject(new Error(`Falha ao executar yt-dlp: ${err.message}`));
+        failOnce(new Error(`Falha ao executar yt-dlp: ${err.message}`));
       });
 
       proc.on('close', (code) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         if (code !== 0 || !stdout.trim()) {
           const detail = stderr.trim().split(/\r?\n/).slice(-2).join(' ');
@@ -373,7 +459,7 @@ export class MusicManager {
                 requestedBy,
               };
             })
-            .filter((t) => Boolean(t.url));
+            .filter((t) => Boolean(t.url) && !isBlockedMusicUrl(t.url));
 
           if (tracks.length === 0) {
             reject(new Error('Nenhuma musica encontrada para essa busca.'));
@@ -402,6 +488,10 @@ export class MusicManager {
     }
 
     const track = state.queue.shift()!;
+    if (isBlockedMusicUrl(track.url)) {
+      console.warn(`[MusicManager] Faixa com URL local/privada ignorada: ${track.title}`);
+      return this.playNext(state);
+    }
     state.currentTrack = track;
     state.pausedByUser = false;
 
@@ -421,6 +511,26 @@ export class MusicManager {
     );
 
     state.activeProcesses = [ytdlp, ffmpeg];
+
+    // Drena stderr (senao o pipe enche e o processo trava), guardando so a cauda.
+    let ytdlpStderr = '';
+    let ffmpegStderr = '';
+    ytdlp.stderr.on('data', (d: Buffer) => {
+      ytdlpStderr = appendTail(ytdlpStderr, d.toString('utf8'), 4_096);
+    });
+    ffmpeg.stderr.on('data', (d: Buffer) => {
+      ffmpegStderr = appendTail(ffmpegStderr, d.toString('utf8'), 4_096);
+    });
+    ytdlp.on('close', (code) => {
+      if (code && code !== 0 && state.currentTrack === track && ytdlpStderr.trim()) {
+        console.warn(`[MusicManager] yt-dlp saiu com codigo ${code}: ${ytdlpStderr.trim().slice(-500)}`);
+      }
+    });
+    ffmpeg.on('close', (code) => {
+      if (code && code !== 0 && state.currentTrack === track && ffmpegStderr.trim()) {
+        console.warn(`[MusicManager] ffmpeg saiu com codigo ${code}: ${ffmpegStderr.trim().slice(-500)}`);
+      }
+    });
 
     ytdlp.on('error', (err) => {
       console.error('[MusicManager] Erro no yt-dlp:', err.message);

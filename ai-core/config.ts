@@ -18,6 +18,15 @@ function parseIntBounded(
   return Math.max(min, Math.min(max, parsed));
 }
 
+/** Remove o prefixo "models/" (formato comum na API) para nao gerar URL com %2F. */
+export function normalizeGeminiModelName(value: string | undefined, fallback: string): string {
+  let name = String(value || '').trim();
+  while (/^models\//i.test(name)) {
+    name = name.slice('models/'.length).trim();
+  }
+  return name || fallback;
+}
+
 function parseVoiceMode(value: string | undefined): VoiceMode {
   const normalized = String(value ?? 'ptt').trim().toLowerCase();
   if (normalized === 'always' || normalized === 'ptt' || normalized === 'wakeword') {
@@ -59,11 +68,11 @@ export function loadConfig(envPath?: string): AppConfig {
     geminiApiBaseUrl: (env.GEMINI_API_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta')
       .trim()
       .replace(/\/+$/, ''),
-    geminiModel: (env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim(),
-    geminiSttModel: (env.GEMINI_STT_MODEL || 'gemini-3.5-flash-lite').trim(),
-    geminiTtsModel: (env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-lite-tts').trim(),
+    geminiModel: normalizeGeminiModelName(env.GEMINI_MODEL, 'gemini-3.5-flash-lite'),
+    geminiSttModel: normalizeGeminiModelName(env.GEMINI_STT_MODEL, 'gemini-3.5-flash-lite'),
+    geminiTtsModel: normalizeGeminiModelName(env.GEMINI_TTS_MODEL, 'gemini-3.8-flash-lite-tts'),
     geminiTtsVoice: (env.GEMINI_TTS_VOICE || 'Kore').trim(),
-    geminiEmbeddingModel: (env.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-2').trim(),
+    geminiEmbeddingModel: normalizeGeminiModelName(env.GEMINI_EMBEDDING_MODEL, 'gemini-embedding-2'),
     ttsEnabled: parseBool(env.TTS_ENABLED, true),
     ttsStreaming: parseBool(env.TTS_STREAMING, true),
 

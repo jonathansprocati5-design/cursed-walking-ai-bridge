@@ -4,7 +4,7 @@ import {
   stripWavHeader,
   upsampleTo48kStereo,
 } from './audioUtils.js';
-import { assertGeminiConfig } from './config.js';
+import { assertGeminiConfig, normalizeGeminiModelName } from './config.js';
 import { GeminiRequestError, resolveFastThinkingConfig } from './geminiClient.js';
 import type { AppConfig, SpeechStreamStats, SpeechSynthesisResult } from './types.js';
 
@@ -48,12 +48,12 @@ export class SpeechService {
 
   constructor(config: AppConfig) {
     this.config = config;
-    this.activeTtsModel = config.geminiTtsModel || 'gemini-3.8-flash-lite-tts';
+    this.activeTtsModel = normalizeGeminiModelName(config.geminiTtsModel, 'gemini-3.8-flash-lite-tts');
   }
 
   private getCandidateTtsModels(): string[] {
     const ordered = [this.activeTtsModel, this.config.geminiTtsModel, ...TTS_FALLBACK_ORDER]
-      .map((m) => String(m || '').trim())
+      .map((m) => normalizeGeminiModelName(m, ''))
       .filter(Boolean);
     return [...new Set(ordered)];
   }
@@ -61,9 +61,7 @@ export class SpeechService {
   async transcribeAudio(wav16kBuffer: Buffer, wakeWords: string[] = []): Promise<string> {
     assertGeminiConfig(this.config);
 
-    const endpoint = `${this.config.geminiApiBaseUrl}/models/${encodeURIComponent(
-      this.config.geminiSttModel
-    )}:generateContent`;
+    const endpoint = `${this.config.geminiApiBaseUrl}/models/${encodeURIComponent(normalizeGeminiModelName(this.config.geminiSttModel, ''))}:generateContent`;
 
     const hintLine =
       wakeWords.length > 0
@@ -73,7 +71,7 @@ export class SpeechService {
     const generationConfig: Record<string, unknown> = {
       maxOutputTokens: 160,
     };
-    if (/^gemini-2\./i.test(this.config.geminiSttModel)) {
+    if (/^gemini-2\./i.test(normalizeGeminiModelName(this.config.geminiSttModel, ''))) {
       generationConfig.temperature = 0.1;
     }
     const thinkingConfig = resolveFastThinkingConfig(this.config.geminiSttModel);

@@ -24,6 +24,10 @@ export interface MusicCoordinationHooks {
   onResumeMusic: () => void;
 }
 
+interface TtsTaskToken {
+  cancelled: boolean;
+}
+
 interface GuildAudioState {
   guildId: string;
   connection: SubscriptionConnection;
@@ -34,6 +38,8 @@ interface GuildAudioState {
   chain: Promise<void>;
   activeReject?: (err: Error) => void;
   activeAbort?: () => void;
+  tasks: Set<TtsTaskToken>;
+  cleanedUp: boolean;
 }
 
 export interface AudioCoordinatorDeps {
@@ -95,6 +101,8 @@ export class AudioCoordinator {
       isSpeaking: false,
       pendingCount: 0,
       chain: Promise.resolve(),
+      tasks: new Set(),
+      cleanedUp: false,
     });
   }
 
@@ -125,15 +133,22 @@ export class AudioCoordinator {
     const state = this.states.get(guildId)!;
     state.connection = connection;
     state.pendingCount += 1;
+    const token: TtsTaskToken = { cancelled: false };
+    state.tasks.add(token);
 
     const runTask = async () => {
       try {
-        await this.executeSingleTts(state, pcm48kStereo);
+        if (!token.cancelled && !state.cleanedUp) {
+          await this.executeSingleTts(state, pcm48kStereo);
+        }
       } finally {
+        state.tasks.delete(token);
         state.pendingCount = Math.max(0, state.pendingCount - 1);
         if (state.pendingCount === 0) {
           state.isSpeaking = false;
-          state.musicHooks?.onResumeMusic();
+          if (!state.cleanedUp && this.states.get(guildId) === state) {
+            state.musicHooks?.onResumeMusic();
+          }
         }
       }
     };
@@ -158,17 +173,24 @@ export class AudioCoordinator {
     const state = this.states.get(guildId)!;
     state.connection = connection;
     state.pendingCount += 1;
+    const token: TtsTaskToken = { cancelled: false };
+    state.tasks.add(token);
 
     let metrics: { firstAudioMs: number } = { firstAudioMs: 0 };
 
     const runTask = async () => {
       try {
-        metrics = await this.executeStreamTts(state, producer);
+        if (!token.cancelled && !state.cleanedUp) {
+          metrics = await this.executeStreamTts(state, producer);
+        }
       } finally {
+        state.tasks.delete(token);
         state.pendingCount = Math.max(0, state.pendingCount - 1);
         if (state.pendingCount === 0) {
           state.isSpeaking = false;
-          state.musicHooks?.onResumeMusic();
+          if (!state.cleanedUp && this.states.get(guildId) === state) {
+            state.musicHooks?.onResumeMusic();
+          }
         }
       }
     };
@@ -180,6 +202,10 @@ export class AudioCoordinator {
   stopTts(guildId: string): void {
     const state = this.states.get(guildId);
     if (!state) return;
+    // Cancela tambem as falas ainda enfileiradas, nao so a atual.
+    for (const task of state.tasks) {
+      task.cancelled = true;
+    }
     try {
       state.activeAbort?.();
     } catch {
@@ -199,6 +225,7 @@ export class AudioCoordinator {
   cleanupGuild(guildId: string): void {
     const state = this.states.get(guildId);
     if (!state) return;
+    state.cleanedUp = true;
     this.stopTts(guildId);
     this.states.delete(guildId);
   }

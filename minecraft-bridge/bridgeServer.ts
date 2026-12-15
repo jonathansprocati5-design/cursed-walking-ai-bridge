@@ -4,6 +4,7 @@ import http from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   parseBridgeMessage,
+  sanitizeScreenshotPayload,
   type BridgeMessage,
   type GameTelemetrySnapshot,
   type ScreenshotPayload,
@@ -39,6 +40,8 @@ export class BridgeServer extends EventEmitter {
   private wss: WebSocketServer | null = null;
   private readonly agents = new Map<string, ConnectedAgent>();
   private readonly pendingCaptures = new Map<string, PendingCaptureRequest>();
+  // requestIds expirados: resposta tardia nao deve virar screenshot espontaneo.
+  private readonly expiredCaptureIds = new Map<string, number>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private latestTelemetry: GameTelemetrySnapshot | undefined;
 
@@ -135,6 +138,7 @@ export class BridgeServer extends EventEmitter {
       pending.reject(new Error('BridgeServer encerrado.'));
     }
     this.pendingCaptures.clear();
+    this.expiredCaptureIds.clear();
 
     for (const agent of this.agents.values()) {
       try {
@@ -173,6 +177,24 @@ export class BridgeServer extends EventEmitter {
       });
   }
 
+  private rememberExpiredCapture(requestId: string): void {
+    const now = Date.now();
+    for (const [id, expiresAt] of this.expiredCaptureIds.entries()) {
+      if (expiresAt <= now) this.expiredCaptureIds.delete(id);
+    }
+    this.expiredCaptureIds.set(requestId, now + 60_000);
+  }
+
+  private isExpiredCapture(requestId: string): boolean {
+    const expiresAt = this.expiredCaptureIds.get(requestId);
+    if (expiresAt === undefined) return false;
+    if (expiresAt <= Date.now()) {
+      this.expiredCaptureIds.delete(requestId);
+      return false;
+    }
+    return true;
+  }
+
   private requestCaptureFromAgent(
     agent: ConnectedAgent,
     options?: { prompt?: string; speakInCall?: boolean; timeoutMs?: number }
@@ -183,6 +205,7 @@ export class BridgeServer extends EventEmitter {
     return new Promise<ScreenshotPayload>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingCaptures.delete(requestId);
+        this.rememberExpiredCapture(requestId);
         reject(
           new Error(
             `Tempo esgotado aguardando captura do agente "${agent.clientName}".`
@@ -311,10 +334,15 @@ export class BridgeServer extends EventEmitter {
         }
         if (msg.requestId && this.pendingCaptures.has(msg.requestId)) {
           const pending = this.pendingCaptures.get(msg.requestId)!;
+          // So o agente esperado pode resolver a captura pendente.
+          if (pending.agentId !== id) return;
           clearTimeout(pending.timer);
           this.pendingCaptures.delete(msg.requestId);
           pending.resolve(msg);
           return;
+        }
+        if (msg.requestId && this.isExpiredCapture(msg.requestId)) {
+          return; // resposta tardia apos timeout/fallback: descarta
         }
         this.emit('screenshot', msg);
         return;
@@ -330,6 +358,7 @@ export class BridgeServer extends EventEmitter {
 
       if (msg.type === 'error' && msg.requestId && this.pendingCaptures.has(msg.requestId)) {
         const pending = this.pendingCaptures.get(msg.requestId)!;
+        if (pending.agentId !== id) return;
         clearTimeout(pending.timer);
         this.pendingCaptures.delete(msg.requestId);
         pending.reject(new Error(msg.message));
@@ -390,22 +419,19 @@ export class BridgeServer extends EventEmitter {
 
     if (req.method === 'POST' && url === '/api/screenshot') {
       const body = await readJsonBody(req);
-      const imageBase64 = String(body.imageBase64 || '');
-      if (!imageBase64) {
+      const payload = sanitizeScreenshotPayload({ ...body, source: 'http' });
+      if (!payload) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'imageBase64 is required' }));
+        res.end(
+          JSON.stringify({
+            error: 'Invalid screenshot payload: imageBase64 (string) and image mimeType are required',
+          })
+        );
         return;
       }
-
-      const payload: ScreenshotPayload = {
-        filename: String(body.filename || `http-${Date.now()}.png`),
-        mimeType: String(body.mimeType || 'image/png'),
-        imageBase64,
-        prompt: typeof body.prompt === 'string' ? body.prompt : undefined,
-        speakInCall: Boolean(body.speakInCall),
-        source: 'http',
-        telemetry: (body.telemetry as GameTelemetrySnapshot | undefined) || this.latestTelemetry,
-      };
+      if (!payload.telemetry) {
+        payload.telemetry = this.latestTelemetry;
+      }
 
       this.emit('screenshot', payload);
       res.writeHead(202, { 'Content-Type': 'application/json' });

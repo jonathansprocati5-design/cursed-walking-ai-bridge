@@ -129,13 +129,13 @@ export class BridgeAgent extends EventEmitter {
     prompt?: string;
     speakInCall?: boolean;
     source?: 'command' | 'hotkey';
-  }): Promise<void> {
+  }): Promise<boolean> {
     const captured = await captureMinecraftScreen(
       this.options.screenshotsDir,
       this.options.captureMode
     );
 
-    await this.prepareAndSendScreenshot({
+    return this.prepareAndSendScreenshot({
       requestId: options?.requestId,
       filename: captured.filename,
       mimeType: captured.mimeType,
@@ -288,7 +288,14 @@ export class BridgeAgent extends EventEmitter {
           source: 'hotkey',
           speakInCall: true,
         })
-          .then(() => {
+          .then((sent) => {
+            if (!sent) {
+              res.writeHead(503, { 'Content-Type': 'application/json' });
+              res.end(
+                JSON.stringify({ ok: false, error: 'Bridge desconectada: captura nao enviada' })
+              );
+              return;
+            }
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: true, triggered: true }));
           })

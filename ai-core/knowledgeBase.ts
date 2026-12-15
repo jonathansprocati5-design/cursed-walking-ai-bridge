@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { normalizeGeminiModelName } from './config.js';
 import type { RagChunk, RagSearchResult } from './types.js';
 
 const STOP_WORDS = new Set([
@@ -115,6 +116,16 @@ export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
   return dot;
 }
 
+function isValidEmbeddingVector(vals: unknown): vals is number[] {
+  return (
+    Array.isArray(vals) &&
+    vals.length === LOCAL_VEC_DIM &&
+    vals.every((v) => typeof v === 'number' && Number.isFinite(v))
+  );
+}
+
+const EMBEDDING_BATCH_SIZE = 50;
+
 export class KnowledgeBase {
   private readonly dirPath: string;
   private chunks: RagChunk[] = [];
@@ -144,10 +155,11 @@ export class KnowledgeBase {
     this.embeddingConfig = {
       apiKey: options.apiKey.trim(),
       apiBaseUrl: options.apiBaseUrl.trim().replace(/\/+$/, ''),
-      model: (options.model || 'gemini-embedding-2').trim(),
+      model: normalizeGeminiModelName(options.model, 'gemini-embedding-2'),
       enabled: options.enabled !== false && Boolean(options.apiKey.trim()),
     };
     this.geminiEmbeddingsReady = false;
+    this.queryEmbeddingCache.clear();
   }
 
   getChunkCount(): number {
@@ -206,51 +218,80 @@ export class KnowledgeBase {
     const endpoint = `${this.embeddingConfig.apiBaseUrl}/models/${encodeURIComponent(
       this.embeddingConfig.model
     )}:batchEmbedContents`;
-
     const modelPath = `models/${this.embeddingConfig.model}`;
-    const requests = this.chunks.map((chunk) => ({
-      model: modelPath,
-      outputDimensionality: LOCAL_VEC_DIM,
-      content: {
-        parts: [{ text: `${chunk.title}\n${chunk.content.slice(0, 1800)}` }],
-      },
-    }));
+    const chunksSnapshot = [...this.chunks];
+    const vectors: Float32Array[] = [];
 
     try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': this.embeddingConfig.apiKey,
-        },
-        body: JSON.stringify({ requests }),
-        signal: AbortSignal.timeout(8_000),
-      });
+      // Envia em lotes para nao estourar o limite do provedor conforme a KB cresce.
+      for (let offset = 0; offset < chunksSnapshot.length; offset += EMBEDDING_BATCH_SIZE) {
+        const batch = chunksSnapshot.slice(offset, offset + EMBEDDING_BATCH_SIZE);
+        const requests = batch.map((chunk) => ({
+          model: modelPath,
+          outputDimensionality: LOCAL_VEC_DIM,
+          content: {
+            parts: [{ text: `${chunk.title}\n${chunk.content.slice(0, 1800)}` }],
+          },
+        }));
 
-      if (!res.ok) {
-        return false;
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': this.embeddingConfig.apiKey,
+          },
+          body: JSON.stringify({ requests }),
+          signal: AbortSignal.timeout(8_000),
+        });
+
+        if (!res.ok) {
+          const detail = await res.text().catch(() => '');
+          console.warn(
+            `[KnowledgeBase] Embeddings indisponiveis (HTTP ${res.status}) no lote ${offset / EMBEDDING_BATCH_SIZE + 1}; usando apenas busca local BM25. ${detail.slice(0, 200)}`
+          );
+          return false;
+        }
+
+        const data = (await res.json()) as { embeddings?: Array<{ values?: number[] }> };
+        const batchVectors = data.embeddings || [];
+        if (batchVectors.length !== batch.length) {
+          console.warn(
+            `[KnowledgeBase] Embeddings retornaram ${batchVectors.length} vetores para ${batch.length} trechos; usando apenas busca local BM25.`
+          );
+          return false;
+        }
+        for (const entry of batchVectors) {
+          if (!isValidEmbeddingVector(entry?.values)) {
+            console.warn(
+              '[KnowledgeBase] Vetor de embedding invalido (dimensao/valor); usando apenas busca local BM25.'
+            );
+            return false;
+          }
+          vectors.push(normalizeVector(Float32Array.from(entry.values)));
+        }
       }
-
-      const data = (await res.json()) as { embeddings?: Array<{ values?: number[] }> };
-      const vectors = data.embeddings || [];
-      if (vectors.length !== this.chunks.length) {
-        return false;
-      }
-
-      for (let i = 0; i < this.chunks.length; i++) {
-        const vals = vectors[i]?.values;
-        if (!Array.isArray(vals) || vals.length === 0) return false;
-        this.chunks[i].embedding = normalizeVector(Float32Array.from(vals));
-      }
-
-      this.geminiEmbeddingsReady = true;
-      console.log(
-        `[KnowledgeBase] Embeddings semanticos (${this.embeddingConfig.model}) aquecidos para ${this.chunks.length} trechos.`
+    } catch (err) {
+      console.warn(
+        `[KnowledgeBase] Falha ao aquecer embeddings (${err instanceof Error ? err.message : String(err)}); usando apenas busca local BM25.`
       );
-      return true;
-    } catch {
       return false;
     }
+
+    // So publica se a base nao mudou durante o warmup.
+    if (this.chunks.length !== chunksSnapshot.length || this.chunks.some((c, i) => c !== chunksSnapshot[i])) {
+      console.warn('[KnowledgeBase] Base alterada durante warmup de embeddings; resultado descartado.');
+      return false;
+    }
+    for (let i = 0; i < chunksSnapshot.length; i++) {
+      chunksSnapshot[i].embedding = vectors[i];
+    }
+
+    this.geminiEmbeddingsReady = true;
+    this.queryEmbeddingCache.clear();
+    console.log(
+      `[KnowledgeBase] Embeddings semanticos (${this.embeddingConfig.model}) aquecidos para ${chunksSnapshot.length} trechos.`
+    );
+    return true;
   }
 
   private async getQueryEmbedding(query: string): Promise<Float32Array | null> {
@@ -285,11 +326,17 @@ export class KnowledgeBase {
         }),
         signal: AbortSignal.timeout(1_200),
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        console.warn(`[KnowledgeBase] Embedding de consulta falhou (HTTP ${res.status}); usando busca local.`);
+        return null;
+      }
 
       const data = (await res.json()) as { embedding?: { values?: number[] } };
       const vals = data.embedding?.values;
-      if (!Array.isArray(vals) || vals.length === 0) return null;
+      if (!isValidEmbeddingVector(vals)) {
+        console.warn('[KnowledgeBase] Vetor de consulta invalido (dimensao/valor); usando busca local.');
+        return null;
+      }
 
       const vec = normalizeVector(Float32Array.from(vals));
       if (this.queryEmbeddingCache.size >= MAX_QUERY_EMBEDDING_CACHE) {
@@ -298,7 +345,10 @@ export class KnowledgeBase {
       }
       this.queryEmbeddingCache.set(cacheKey, vec);
       return vec;
-    } catch {
+    } catch (err) {
+      console.warn(
+        `[KnowledgeBase] Embedding de consulta falhou (${err instanceof Error ? err.message : String(err)}); usando busca local.`
+      );
       return null;
     }
   }

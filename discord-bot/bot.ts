@@ -54,6 +54,58 @@ export function splitDiscordMessage(text: string, maxLen = 1950): string[] {
   return chunks;
 }
 
+
+export const MAX_DISCORD_IMAGE_BYTES = 10 * 1024 * 1024;
+const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+export interface DiscordImageAttachmentLike {
+  url: string;
+  size?: number;
+  contentType?: string | null;
+  name?: string | null;
+}
+
+/** Baixa anexo de imagem do Discord com limite de tamanho, timeout e formatos permitidos. */
+export async function downloadDiscordImage(
+  attachment: DiscordImageAttachmentLike,
+  fetchFn: typeof fetch = fetch
+): Promise<Buffer> {
+  const mime = String(attachment.contentType || '').split(';')[0].trim().toLowerCase();
+  if (!ALLOWED_IMAGE_MIME_TYPES.has(mime)) {
+    throw new Error('Formato de imagem nao suportado. Envie PNG, JPEG, WebP ou GIF.');
+  }
+  if (typeof attachment.size === 'number' && attachment.size > MAX_DISCORD_IMAGE_BYTES) {
+    throw new Error('Imagem grande demais (maximo 10 MB).');
+  }
+  const res = await fetchFn(attachment.url, { signal: AbortSignal.timeout(15_000) });
+  if (!res.ok) {
+    throw new Error('Nao consegui baixar a imagem anexada.');
+  }
+  const declared = Number(res.headers.get('content-length') || 0);
+  if (declared > MAX_DISCORD_IMAGE_BYTES) {
+    throw new Error('Imagem grande demais (maximo 10 MB).');
+  }
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > MAX_DISCORD_IMAGE_BYTES) throw new Error('Imagem grande demais (maximo 10 MB).');
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_DISCORD_IMAGE_BYTES) {
+      await reader.cancel().catch(() => {});
+      throw new Error('Imagem grande demais (maximo 10 MB).');
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks);
+}
+
 export class DiscordBotApp {
   private readonly config: AppConfig;
   private readonly client: Client;
@@ -86,6 +138,8 @@ export class DiscordBotApp {
     this.visionHandler = deps.visionHandler;
 
     this.client = new Client({
+      // Texto de IA/titulos/transcricoes nunca deve pingar @everyone/cargos/usuarios.
+      allowedMentions: { parse: [] },
       intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
@@ -222,7 +276,13 @@ export class DiscordBotApp {
 
   private async handleButtonInteraction(interaction: ButtonInteraction): Promise<void> {
     const guildId = interaction.guildId;
-    if (!guildId) return;
+    if (!guildId) {
+      await interaction.reply({
+        content: 'Este comando so funciona em um servidor.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
 
     if (interaction.customId === VOICE_BUTTON_IDS.PTT_TALK) {
       const member = interaction.member as GuildMember | null;
@@ -279,12 +339,13 @@ export class DiscordBotApp {
     }
 
     if (imageAttachment) {
-      const res = await fetch(imageAttachment.url);
-      if (!res.ok) {
-        await message.reply('❌ Nao consegui baixar a imagem anexada.');
+      let imageBuffer: Buffer;
+      try {
+        imageBuffer = await downloadDiscordImage(imageAttachment);
+      } catch (err) {
+        await message.reply(`❌ ${err instanceof Error ? err.message : 'Nao consegui baixar a imagem anexada.'}`);
         return;
       }
-      const imageBuffer = Buffer.from(await res.arrayBuffer());
       await this.visionHandler.analyzeAndPublish({
         imageBuffer,
         mimeType: imageAttachment.contentType || 'image/png',
@@ -331,12 +392,15 @@ export class DiscordBotApp {
         const falarNaCall = interaction.options.getBoolean('falar_na_call') ?? false;
 
         if (imagem) {
-          const res = await fetch(imagem.url);
-          if (!res.ok) {
-            await interaction.editReply('❌ Nao consegui baixar a imagem enviada.');
+          let buf: Buffer;
+          try {
+            buf = await downloadDiscordImage(imagem);
+          } catch (err) {
+            await interaction.editReply(
+              `❌ ${err instanceof Error ? err.message : 'Nao consegui baixar a imagem enviada.'}`
+            );
             return;
           }
-          const buf = Buffer.from(await res.arrayBuffer());
           await interaction.editReply('🔍 Analisando captura de tela com Gemini Vision...');
           await this.visionHandler.analyzeAndPublish({
             imageBuffer: buf,
@@ -456,7 +520,13 @@ export class DiscordBotApp {
       }
 
       case 'tts': {
-        if (!guildId) return;
+        if (!guildId) {
+          await interaction.reply({
+            content: 'Este comando so funciona em um servidor.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
         const ativar = interaction.options.getBoolean('ativar', true);
         if (!this.voiceManager.hasActiveSession(guildId)) {
           await interaction.reply({
@@ -509,21 +579,39 @@ export class DiscordBotApp {
       }
 
       case 'pause': {
-        if (!guildId) return;
+        if (!guildId) {
+          await interaction.reply({
+            content: 'Este comando so funciona em um servidor.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
         const ok = this.musicManager.pause(guildId);
         await interaction.reply(ok ? '⏸️ Musica pausada.' : 'Nenhuma musica tocando no momento.');
         return;
       }
 
       case 'resume': {
-        if (!guildId) return;
+        if (!guildId) {
+          await interaction.reply({
+            content: 'Este comando so funciona em um servidor.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
         const ok = this.musicManager.resume(guildId);
         await interaction.reply(ok ? '▶️ Musica retomada.' : 'Nenhuma musica pausada no momento.');
         return;
       }
 
       case 'skip': {
-        if (!guildId) return;
+        if (!guildId) {
+          await interaction.reply({
+            content: 'Este comando so funciona em um servidor.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
         const skipped = this.musicManager.skip(guildId);
         await interaction.reply(
           skipped ? `⏭️ Pulada: **${skipped.title}**.` : 'Nenhuma musica para pular.'
@@ -532,14 +620,26 @@ export class DiscordBotApp {
       }
 
       case 'stop': {
-        if (!guildId) return;
+        if (!guildId) {
+          await interaction.reply({
+            content: 'Este comando so funciona em um servidor.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
         const ok = this.musicManager.stop(guildId);
         await interaction.reply(ok ? '⏹️ Musica parada e fila limpa.' : 'A fila ja esta vazia.');
         return;
       }
 
       case 'queue': {
-        if (!guildId) return;
+        if (!guildId) {
+          await interaction.reply({
+            content: 'Este comando so funciona em um servidor.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
         const snap = this.musicManager.getQueueSnapshot(guildId);
         if (!snap.currentTrack && snap.queue.length === 0) {
           await interaction.reply('📭 Nenhuma musica na fila no momento.');
@@ -562,7 +662,13 @@ export class DiscordBotApp {
       }
 
       case 'volume': {
-        if (!guildId) return;
+        if (!guildId) {
+          await interaction.reply({
+            content: 'Este comando so funciona em um servidor.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
         const nivel = interaction.options.getInteger('nivel', true);
         const applied = this.musicManager.setVolume(guildId, nivel);
         await interaction.reply(`🔊 Volume ajustado para **${applied}%**.`);

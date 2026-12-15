@@ -1,4 +1,4 @@
-import { assertGeminiConfig } from './config.js';
+import { assertGeminiConfig, normalizeGeminiModelName } from './config.js';
 import type { KnowledgeBase } from './knowledgeBase.js';
 import { buildCursedWalkingSystemPrompt, buildVisionAnalysisPrompt } from './prompts.js';
 import type {
@@ -63,11 +63,12 @@ export class GeminiRequestError extends Error {
  * - gemini-3.8-flash / gemini-4*: thinkingLevel: 'LOW' (nao suportam MINIMAL).
  */
 export function resolveFastThinkingConfig(modelName: string): ThinkingConfig | undefined {
-  const m = String(modelName || '').trim().toLowerCase();
+  const m = normalizeGeminiModelName(modelName, '').toLowerCase();
   if (!m) return undefined;
 
   if (/^gemini-2\.5/.test(m)) {
-    return { thinkingBudget: 0 };
+    // O 2.5 Pro nao permite desligar thinking (minimo 128); budget 0 gera HTTP 400.
+    return { thinkingBudget: m.includes('-pro') ? 128 : 0 };
   }
 
   if (/^gemini-[34]/.test(m)) {
@@ -88,7 +89,7 @@ function buildGenerationConfig(
     maxOutputTokens,
   };
 
-  if (/^gemini-2\./i.test(modelName) && typeof legacyTemperature === 'number') {
+  if (/^gemini-2\./i.test(normalizeGeminiModelName(modelName, '')) && typeof legacyTemperature === 'number') {
     cfg.temperature = legacyTemperature;
   }
 
@@ -104,6 +105,8 @@ export class GeminiClient {
   private readonly config: AppConfig;
   private readonly knowledgeBase: KnowledgeBase;
   private readonly histories = new Map<string, SessionHistory>();
+  private readonly sessionChains = new Map<string, Promise<unknown>>();
+  private readonly sessionGenerations = new Map<string, number>();
 
   constructor(config: AppConfig, knowledgeBase: KnowledgeBase) {
     this.config = config;
@@ -111,6 +114,8 @@ export class GeminiClient {
   }
 
   clearHistory(sessionId: string): boolean {
+    // Incrementa a geracao: chamadas em voo/na fila nao podem regravar o historico limpo.
+    this.sessionGenerations.set(sessionId, (this.sessionGenerations.get(sessionId) ?? 0) + 1);
     return this.histories.delete(sessionId);
   }
 
@@ -141,6 +146,29 @@ export class GeminiClient {
     sessionId: string,
     userMessage: string,
     options?: { mode?: PromptMode; telemetryContext?: string }
+  ): Promise<{ reply: string; ragSources: string[] }> {
+    // Serializa por sessao: mensagens simultaneas no mesmo canal nao se sobrescrevem.
+    const generation = this.sessionGenerations.get(sessionId) ?? 0;
+    const previous = this.sessionChains.get(sessionId) ?? Promise.resolve();
+    const run = previous.then(
+      () => this.chatInternal(sessionId, userMessage, options, generation),
+      () => this.chatInternal(sessionId, userMessage, options, generation)
+    );
+    const tracked = run.catch(() => {});
+    this.sessionChains.set(sessionId, tracked);
+    tracked.then(() => {
+      if (this.sessionChains.get(sessionId) === tracked) {
+        this.sessionChains.delete(sessionId);
+      }
+    });
+    return run;
+  }
+
+  private async chatInternal(
+    sessionId: string,
+    userMessage: string,
+    options: { mode?: PromptMode; telemetryContext?: string } | undefined,
+    generation: number
   ): Promise<{ reply: string; ragSources: string[] }> {
     assertGeminiConfig(this.config);
 
@@ -216,8 +244,11 @@ export class GeminiClient {
       },
     ].slice(-maxTurns);
 
-    this.histories.delete(sessionId);
-    this.histories.set(sessionId, { turns: updatedTurns, updatedAt: now });
+    // Se /clear rodou durante a chamada, nao ressuscita o historico.
+    if ((this.sessionGenerations.get(sessionId) ?? 0) === generation) {
+      this.histories.delete(sessionId);
+      this.histories.set(sessionId, { turns: updatedTurns, updatedAt: now });
+    }
     return { reply, ragSources: sources };
   }
 
@@ -276,7 +307,7 @@ export class GeminiClient {
     payload: unknown,
     options?: { retries?: number; timeoutMs?: number }
   ): Promise<string> {
-    const url = `${this.config.geminiApiBaseUrl}/models/${encodeURIComponent(model)}:generateContent`;
+    const url = `${this.config.geminiApiBaseUrl}/models/${encodeURIComponent(normalizeGeminiModelName(model, ''))}:generateContent`;
     const retries = options?.retries ?? 1;
     const timeoutMs = options?.timeoutMs ?? 20_000;
 

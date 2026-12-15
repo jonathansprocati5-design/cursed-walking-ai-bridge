@@ -1,6 +1,6 @@
 {
   "name": "cursed-walking-ai-bridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Multimodal Discord AI Chatbot (Cursed Walking Forge 1.20.1 RAG, Voice STT/TTS, Music) integrated with a WebSocket/HTTP Minecraft Screenshot & Telemetry Bridge.",
   "type": "module",
   "main": "dist/discord-bot/index.js",
@@ -13,7 +13,8 @@
     "start:bridge": "node dist/minecraft-bridge/index.js",
     "dev": "tsx discord-bot/index.ts",
     "dev:bridge": "tsx minecraft-bridge/index.ts",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "typecheck": "tsc -p tsconfig.test.json"
   },
   "keywords": [
     "discord-bot",

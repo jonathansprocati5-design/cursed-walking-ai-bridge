@@ -42,7 +42,16 @@ function swapExtension(filename: string, targetExt: string): string {
 /**
  * Redimensiona e comprime imagens pesadas (ex: prints 4K) para resolucao leve (padrao 1280x720 JPEG)
  * com sharp antes de trafegar pela ponte WebSocket, Discord ou API Gemini.
+ * Formatos nao suportados pelo Gemini (ex.: SVG) sao rasterizados para JPEG;
+ * buffer corrompido/nao-imagem gera erro claro em vez de ser repassado como valido.
  */
+const FORMAT_TO_MIME: Record<string, string> = {
+  png: 'image/png',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+};
+
 export async function optimizeImageForVision(
   inputBuffer: Buffer,
   options?: {
@@ -53,44 +62,62 @@ export async function optimizeImageForVision(
     quality?: number;
   }
 ): Promise<OptimizedImageResult> {
-  const maxWidth = options?.maxWidth ?? 1280;
-  const maxHeight = options?.maxHeight ?? 720;
-  const quality = options?.quality ?? 80;
+  const maxWidth = Math.max(16, Math.floor(options?.maxWidth ?? 1280) || 1280);
+  const maxHeight = Math.max(16, Math.floor(options?.maxHeight ?? 720) || 720);
+  const quality = Math.max(1, Math.min(100, Math.floor(options?.quality ?? 80) || 80));
   const origFilename = options?.filename || 'screenshot.png';
-  const origMime = options?.mimeType || 'image/png';
+
+  if (!inputBuffer || inputBuffer.length === 0) {
+    throw new Error('Imagem vazia ou invalida.');
+  }
+
+  let meta: Awaited<ReturnType<ReturnType<typeof sharp>['metadata']>>;
+  try {
+    meta = await sharp(inputBuffer, { failOn: 'error', limitInputPixels: 100_000_000 }).metadata();
+  } catch {
+    throw new Error('Imagem invalida ou corrompida (nao foi possivel decodificar).');
+  }
+
+  const format = String(meta.format || '').toLowerCase();
+  const width = meta.width ?? 0;
+  const height = meta.height ?? 0;
+  if (!format || width <= 0 || height <= 0) {
+    throw new Error('Imagem invalida ou corrompida (formato/dimensoes nao reconhecidos).');
+  }
+
+  const actualMime = FORMAT_TO_MIME[format];
+  const withinBounds = width <= maxWidth && height <= maxHeight;
+
+  // Preserva imagens pequenas ja em formato suportado, com MIME real detectado.
+  if (actualMime && withinBounds && inputBuffer.length <= 64 * 1024) {
+    return {
+      buffer: inputBuffer,
+      mimeType: actualMime,
+      filename: origFilename,
+      width: meta.width,
+      height: meta.height,
+      optimized: false,
+    };
+  }
+
+  if (
+    (format === 'jpeg' || format === 'webp') &&
+    withinBounds &&
+    inputBuffer.length <= 220 * 1024
+  ) {
+    return {
+      buffer: inputBuffer,
+      mimeType: actualMime,
+      filename: origFilename,
+      width: meta.width,
+      height: meta.height,
+      optimized: false,
+    };
+  }
 
   try {
-    const meta = await sharp(inputBuffer, { failOn: 'none' }).metadata();
-    const width = meta.width ?? 0;
-    const height = meta.height ?? 0;
-    const withinBounds = width > 0 && height > 0 && width <= maxWidth && height <= maxHeight;
-
-    // Preserva imagens minusculas (ex: testes 1x1) sem recompressao
-    if (inputBuffer.length <= 64 * 1024 && (withinBounds || (width <= maxWidth && height <= maxHeight))) {
-      return {
-        buffer: inputBuffer,
-        mimeType: origMime,
-        filename: origFilename,
-        width: meta.width,
-        height: meta.height,
-        optimized: false,
-      };
-    }
-
-    // Evita trabalho duplicado se ja veio comprimida (ex: JPEG do agente ou Windows capture)
-    const isAlreadyCompactFormat = /image\/(jpeg|webp)/i.test(origMime);
-    if (isAlreadyCompactFormat && withinBounds && inputBuffer.length <= 220 * 1024) {
-      return {
-        buffer: inputBuffer,
-        mimeType: origMime,
-        filename: origFilename,
-        width: meta.width,
-        height: meta.height,
-        optimized: false,
-      };
-    }
-
-    const out = await sharp(inputBuffer, { failOn: 'none' })
+    const out = await sharp(inputBuffer, { failOn: 'error', limitInputPixels: 100_000_000 })
+      .rotate()
       .resize({
         width: maxWidth,
         height: maxHeight,
@@ -100,10 +127,10 @@ export async function optimizeImageForVision(
       .jpeg({ quality, mozjpeg: false })
       .toBuffer({ resolveWithObject: true });
 
-    if (out.data.length >= inputBuffer.length && withinBounds) {
+    if (actualMime && out.data.length >= inputBuffer.length && withinBounds) {
       return {
         buffer: inputBuffer,
-        mimeType: origMime,
+        mimeType: actualMime,
         filename: origFilename,
         width: meta.width,
         height: meta.height,
@@ -120,11 +147,6 @@ export async function optimizeImageForVision(
       optimized: true,
     };
   } catch {
-    return {
-      buffer: inputBuffer,
-      mimeType: origMime,
-      filename: origFilename,
-      optimized: false,
-    };
+    throw new Error('Imagem invalida ou corrompida (falha ao converter).');
   }
 }

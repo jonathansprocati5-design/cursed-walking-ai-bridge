@@ -1,0 +1,1 @@
+{"compilerOptions":{"declaration":false,"noEmit":true,"sourceMap":false},"exclude":["node_modules","dist"],"extends":"./tsconfig.json","include":["ai-core/**/*","minecraft-bridge/**/*","discord-bot/**/*","types/**/*","tests/**/*"]}
